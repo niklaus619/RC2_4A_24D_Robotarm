@@ -2,16 +2,19 @@
 
 from time import monotonic
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font, ttk
 
 from achsprofil import SLOTS, limit_value
 from home_all import JOB_ACTIVE, TEACH_AXES, teach_pose
 from inform_job import JobMove, JobOutput, OUTPUT_LABELS
 from kinematik import jog_arguments, load_geometry
 from manuell import Handbetrieb, job_fault_text
+from oberflaeche import scrollbar_feed, wrap_label
 
 
 class TeachBetrieb(Handbetrieb):
+    title = "Teach-Betrieb"
+
     def __init__(self, parent, on_close, link, snapshot, job, open_job, capture):
         self.open_job = open_job
         self.capture_point = capture
@@ -20,12 +23,10 @@ class TeachBetrieb(Handbetrieb):
         self.cart_message = ""
         self.snapshot_at = 0.0
         super().__init__(parent, on_close, link, snapshot)
-        self.window.title("RC2_4A · Teach-Betrieb")
-        self.window.minsize(520, 350)
         self.update_job(job)
 
     def build_extras(self, content):
-        modes = ttk.Frame(content)
+        modes = ttk.LabelFrame(content, text="Koordinatensystem", padding=(10, 4))
         modes.pack(fill="x", before=self.jog, pady=(0, 8))
         self.mode = tk.StringVar(master=self.window, value="Achsen")
         for name in ("Achsen", "Global", "TCP"):
@@ -35,34 +36,42 @@ class TeachBetrieb(Handbetrieb):
             button.grid_remove()
 
         self.cartesian = ttk.LabelFrame(content, text="Kartesisch verfahren", padding=10)
+        self.cartesian.columnconfigure((1, 2), weight=1, uniform="cartesian")
         self.step = tk.StringVar(master=self.window, value="1")
         self.cart_position = tk.StringVar(master=self.window)
         self.cart_status = tk.StringVar(master=self.window)
-        ttk.Label(self.cartesian, textvariable=self.cart_position).grid(row=0, column=0, columnspan=3, sticky="w")
-        ttk.Label(self.cartesian, text="Schrittweite (mm)").grid(row=1, column=0, sticky="w")
-        ttk.Entry(self.cartesian, textvariable=self.step, width=7).grid(row=1, column=1, sticky="w")
-        ttk.Button(self.cartesian, text="Stopp", command=self.stop_motion).grid(row=1, column=2, sticky="ew")
+        position = ttk.Label(self.cartesian, textvariable=self.cart_position, style="Position.TLabel", wraplength=480)
+        position.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+        wrap_label(position, 660, inset=20)
+        ttk.Label(self.cartesian, text="Schrittweite (mm)").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(self.cartesian, textvariable=self.step, width=7).grid(row=1, column=1, sticky="w", padx=3)
+        ttk.Button(self.cartesian, text="Stopp", command=self.stop_motion, style="Stop.TButton").grid(
+            row=1, column=2, sticky="ew", padx=3
+        )
         self.cart_buttons = []
         for axis, name in enumerate("XYZ"):
             ttk.Label(self.cartesian, text=name).grid(row=axis + 2, column=0, sticky="w")
             for column, sign in enumerate((-1, 1), start=1):
-                button = ttk.Button(self.cartesian, text="−" if sign < 0 else "+",
+                button = ttk.Button(self.cartesian, text="−" if sign < 0 else "+", style="Jog.TButton",
                                     command=lambda i=axis, d=sign: self.move_cartesian(i, d))
                 button.grid(row=axis + 2, column=column, padx=3, pady=2, sticky="ew")
                 self.cart_buttons.append(button)
-        ttk.Label(self.cartesian, textvariable=self.cart_status, wraplength=480).grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=(6, 0)
-        )
+        status = ttk.Label(self.cartesian, textvariable=self.cart_status, wraplength=480)
+        status.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        wrap_label(status, 560, inset=20)
 
         points = self.points = ttk.LabelFrame(content, text="Teach-Punkte", padding=10)
         points.pack(fill="both", expand=True, pady=(10, 0))
         self.job_title = tk.StringVar(master=self.window)
         self.point_status = tk.StringVar(master=self.window)
-        ttk.Label(points, textvariable=self.job_title).pack(anchor="w")
+        title = ttk.Label(points, textvariable=self.job_title, style="Strong.TLabel", wraplength=480)
+        title.pack(fill="x")
+        wrap_label(title, 560, inset=20)
         actions = ttk.Frame(points)
         actions.pack(fill="x", pady=(4, 6))
         ttk.Button(actions, text="INFORM-Datei laden …", command=self.choose_job).pack(side="left")
-        self.record_button = ttk.Button(actions, text="Teach-Punkt speichern", command=self.record)
+        self.record_button = ttk.Button(actions, text="Teach-Punkt speichern", command=self.record,
+                                        style="Primary.TButton")
         self.record_button.pack(side="right")
         outputs = ttk.Frame(points)
         outputs.pack(fill="x", pady=(0, 6))
@@ -74,24 +83,35 @@ class TeachBetrieb(Handbetrieb):
         self.output_action.pack(side="left", padx=6)
         self.record_output_button = ttk.Button(outputs, text="Schaltpunkt hinzufügen", command=self.record_output)
         self.record_output_button.pack(side="left")
-        ttk.Label(points, text="Schaltpunkt nach der markierten Zeile einfügen oder ans Ende anhängen.",
-                  wraplength=480).pack(anchor="w", pady=(0, 6))
+        hint = ttk.Label(points, text="Schaltpunkt nach der markierten Zeile einfügen oder ans Ende anhängen.",
+                         wraplength=480, style="Muted.TLabel")
+        hint.pack(fill="x", pady=(0, 6))
+        wrap_label(hint, 560, inset=20)
         listing = ttk.Frame(points)
         listing.pack(fill="both", expand=True)
         self.table = ttk.Treeview(listing, columns=("aktion", *TEACH_AXES), show="tree headings", height=4,
                                   selectmode="browse")
+        measure = font.nametofont("TkDefaultFont", self.window).measure
         self.table.heading("#0", text="Punkt")
-        self.table.column("#0", width=48, stretch=False)
+        self.table.column("#0", width=measure("Punkt") + 24, stretch=False)
         self.table.heading("aktion", text="Aktion")
-        self.table.column("aktion", width=95, minwidth=85)
+        action_width = measure("Warten 5000 ms") + 18
+        self.table.column("aktion", width=action_width, minwidth=action_width)
+        axis_width = measure("−999.999 mm") + 16
         for axis in TEACH_AXES:
             self.table.heading(axis, text=axis)
-            self.table.column(axis, width=80, minwidth=55, anchor="e")
+            self.table.column(axis, width=axis_width, minwidth=axis_width, anchor="e")
         scroll = ttk.Scrollbar(listing, orient="vertical", command=self.table.yview)
-        self.table.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.table.pack(side="left", fill="both", expand=True)
-        ttk.Label(points, textvariable=self.point_status, wraplength=480).pack(anchor="w", pady=(4, 0))
+        xbar = ttk.Scrollbar(listing, orient="horizontal", command=self.table.xview)
+        listing.rowconfigure(0, weight=1)
+        listing.columnconfigure(0, weight=1)
+        scroll.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+        self.table.configure(yscrollcommand=scrollbar_feed(scroll), xscrollcommand=scrollbar_feed(xbar))
+        self.table.grid(row=0, column=0, sticky="nsew")
+        status = ttk.Label(points, textvariable=self.point_status, wraplength=480)
+        status.pack(fill="x", pady=(4, 0))
+        wrap_label(status, 560, inset=20)
         self.geometry = None
         try:
             self.geometry = load_geometry(self.profile)

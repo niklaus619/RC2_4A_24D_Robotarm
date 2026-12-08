@@ -8,6 +8,7 @@ from achsprofil import (
     INPUT_PINS, MAPPINGS, MAX_JOG_RATE, MAX_PRODUCTION_RATE, RAMP_FIELDS, SEEK_DIRECTIONS, SLOT_IDS, SLOT_LABELS, UNITS,
     blank_profile, load_profile, profile_path, ramp_time, save_profile,
 )
+from oberflaeche import BACKGROUND, ScrollPage, wrap_label
 
 
 class AchsInbetriebnahme:
@@ -26,23 +27,28 @@ class AchsInbetriebnahme:
             profile = blank_profile()
             self.save_message.set(f"Achsprofil konnte nicht geöffnet werden: {error}")
 
-        content = ttk.Frame(self.window, padding=16)
-        content.pack(fill="both", expand=True)
+        page = ScrollPage(self.window)
+        content = page.content
+        ttk.Label(content, text="Einstellungen", style="Title.TLabel").pack(anchor="w", pady=(0, 10))
         live = ttk.LabelFrame(content, text="Endschalter-Eingänge live", padding=10)
         live.pack(fill="x", pady=(0, 12))
         for column, pin in enumerate(INPUT_PINS):
             live.columnconfigure(column, weight=1)
             ttk.Label(live, text=pin).grid(row=0, column=column)
-            ttk.Label(live, textvariable=self.raw[pin], width=7, anchor="center").grid(row=1, column=column)
-        ttk.Label(live, textvariable=self.live_message, wraplength=610).grid(
-            row=2, column=0, columnspan=len(INPUT_PINS), sticky="w", pady=(8, 0)
-        )
+            ttk.Label(live, textvariable=self.raw[pin], width=7, anchor="center",
+                      style="Reading.TLabel").grid(row=1, column=column, sticky="ew", padx=3, pady=(3, 0))
+        message = ttk.Label(live, textvariable=self.live_message, wraplength=610, style="Muted.TLabel")
+        message.grid(row=2, column=0, columnspan=len(INPUT_PINS), sticky="ew", pady=(8, 0))
+        wrap_label(message, 680, inset=20)
 
         axes = ttk.LabelFrame(content, text="Achsprofil", padding=10)
         axes.pack(fill="x")
         headings = ("Achse", *ENDSTOP_LABELS, "Einheit", "Software-Min.", "Software-Max.")
         for column, heading in enumerate(headings):
-            ttk.Label(axes, text=heading).grid(row=0, column=column, sticky="w", padx=4)
+            axes.columnconfigure(column, weight=int(column > 0))
+            ttk.Label(axes, text=heading, style="Strong.TLabel").grid(
+                row=0, column=column, sticky="w", padx=4, pady=(0, 4)
+            )
         self.values = {}
         self.switch_states = {}
         for row, axis in enumerate(AXES, start=1):
@@ -62,21 +68,24 @@ class AchsInbetriebnahme:
                 value.trace_add("write", self.update_switch_states)
             ttk.Combobox(
                 axes, textvariable=self.values[axis]["einheit"], values=UNITS, width=5, state="readonly"
-            ).grid(row=row, column=4, sticky="nw", padx=4, pady=3)
+            ).grid(row=row, column=4, sticky="new", padx=4, pady=3)
             for column, field in enumerate(("minimum", "maximum"), start=5):
                 ttk.Entry(axes, textvariable=self.values[axis][field], width=12).grid(
-                    row=row, column=column, sticky="nw", padx=4, pady=3
+                    row=row, column=column, sticky="new", padx=4, pady=3
                 )
 
         drives = ttk.LabelFrame(content, text="Antrieb und Inbetriebnahme", padding=10)
         drives.pack(fill="x", pady=(10, 8))
         jog_limit = f"{MAX_JOG_RATE:,}".replace(",", ".")
         production_limit = f"{MAX_PRODUCTION_RATE:,}".replace(",", ".")
-        headers = ("Achse", "Treiberplatz", "Schritte / Einheit", f"Jograte\nmax. {jog_limit} Schr./s",
+        headers = ("Achse", "Treiberplatz", "Schritte /\nEinheit", f"Jograte\nmax. {jog_limit} Schr./s",
                    f"Produktionsgeschw.\nmax. {production_limit} Schr./s", "Messweg", "Motor-DIR",
                    "Ref.-Richtung", "Rampeneditor")
         for column, heading in enumerate(headers):
-            ttk.Label(drives, text=heading).grid(row=0, column=column, sticky="w", padx=4)
+            drives.columnconfigure(column, weight=int(column > 0))
+            ttk.Label(drives, text=heading, style="Strong.TLabel").grid(
+                row=0, column=column, sticky="sw", padx=4, pady=(0, 4)
+            )
         choices = {"steckplatz": tuple(SLOT_LABELS.values()), "richtung": DIRECTIONS, "referenzrichtung": SEEK_DIRECTIONS}
         self.ramp_labels = {}
         for row, axis in enumerate(AXES, start=1):
@@ -84,16 +93,22 @@ class AchsInbetriebnahme:
             for column, field in enumerate(DRIVE_FIELDS, start=1):
                 value = self.values[axis][field]
                 if field in choices:
-                    editor = ttk.Combobox(drives, textvariable=value, values=choices[field], width=10, state="readonly")
+                    editor = ttk.Combobox(drives, textvariable=value, values=choices[field], width=9, state="readonly")
                 else:
-                    editor = ttk.Entry(drives, textvariable=value, width=12)
-                editor.grid(row=row, column=column, sticky="w", padx=4, pady=2)
+                    editor = ttk.Entry(drives, textvariable=value, width=8)
+                editor.grid(row=row, column=column, sticky="ew", padx=4, pady=2)
             self.ramp_labels[axis] = tk.StringVar(master=self.window, value=self.ramp_summary(axis))
             ttk.Button(drives, textvariable=self.ramp_labels[axis], command=lambda selected=axis: self.edit_ramp(selected)).grid(
                 row=row, column=len(headers) - 1, sticky="ew", padx=4, pady=2
             )
-        ttk.Button(content, text="Achsprofil speichern", command=self.save).pack(anchor="w")
-        ttk.Label(content, textvariable=self.save_message, wraplength=660).pack(anchor="w", pady=(6, 0))
+        footer = ttk.Frame(self.window, style="Page.TFrame", padding=(18, 8, 18, 12))
+        footer.pack(side="bottom", before=page, fill="x")
+        save = ttk.Button(footer, text="Achsprofil speichern", command=self.save, style="Primary.TButton")
+        save.pack(side="left")
+        message = ttk.Label(footer, textvariable=self.save_message, wraplength=300, style="Page.TLabel")
+        message.pack(side="left", fill="x", expand=True, padx=(12, 0))
+        wrap_label(message, 660, inset=save.winfo_reqwidth() + 48)
+        page.fit()
 
     def ramp_summary(self, axis: str) -> str:
         rise, fall = (self.values[axis][field].get() for field in RAMP_FIELDS)
@@ -103,13 +118,22 @@ class AchsInbetriebnahme:
         dialog = tk.Toplevel(self.window)
         dialog.title(f"{axis} · Rampeneditor")
         dialog.transient(self.window)
-        content = ttk.Frame(dialog, padding=12)
+        dialog.configure(background=BACKGROUND)
+        content = ttk.Frame(dialog, padding=16, style="Page.TFrame")
         content.pack(fill="both", expand=True)
+        content.columnconfigure(1, weight=1)
+        ttk.Label(content, text=f"{axis} · Rampeneditor", style="Title.TLabel").grid(
+            row=0, columnspan=2, sticky="w", pady=(0, 10)
+        )
         values = [tk.StringVar(master=dialog, value=self.values[axis][field].get()) for field in RAMP_FIELDS]
-        for index, (label, value) in enumerate(zip(("Anfahrzeit (ms)", "Bremszeit (ms)"), values)):
-            ttk.Label(content, text=label).grid(row=index, column=0, sticky="w", padx=(0, 8), pady=4)
-            ttk.Entry(content, textvariable=value, width=10).grid(row=index, column=1, pady=4)
-        ttk.Label(content, text="0 ms deaktiviert die jeweilige Rampe.").grid(row=2, columnspan=2, sticky="w", pady=4)
+        for index, (label, value) in enumerate(zip(("Anfahrzeit (ms)", "Bremszeit (ms)"), values), start=1):
+            ttk.Label(content, text=label, style="Page.TLabel").grid(
+                row=index, column=0, sticky="w", padx=(0, 12), pady=4
+            )
+            ttk.Entry(content, textvariable=value, width=10).grid(row=index, column=1, sticky="ew", pady=4)
+        ttk.Label(content, text="0 ms deaktiviert die jeweilige Rampe.", style="Page.TLabel").grid(
+            row=3, columnspan=2, sticky="w", pady=4
+        )
 
         def apply():
             try:
@@ -122,7 +146,11 @@ class AchsInbetriebnahme:
             self.ramp_labels[axis].set(self.ramp_summary(axis))
             dialog.destroy()
 
-        ttk.Button(content, text="Übernehmen", command=apply).grid(row=3, column=1, sticky="e", pady=(6, 0))
+        ttk.Button(content, text="Übernehmen", command=apply, style="Primary.TButton").grid(
+            row=4, column=1, sticky="e", pady=(10, 0)
+        )
+        dialog.update_idletasks()
+        dialog.minsize(content.winfo_reqwidth(), content.winfo_reqheight())
         dialog.grab_set()
 
     def show_inputs(self, bits: str):

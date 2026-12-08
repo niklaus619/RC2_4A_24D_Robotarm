@@ -6,6 +6,8 @@ from zlib import crc32
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from oberflaeche import ScrollPage, wrap_label
+
 from achsprofil import (
     AXES, EMPTY, FIFTH_DRIVER_INDEX, INPUT_PINS, RAMP_FIELDS, SLOTS, blank_profile, limit_value,
     load_profile, profile_path, ramp_time, save_profile,
@@ -110,10 +112,12 @@ def motion_arguments(axis: str, values: dict[str, str], *, home: bool, direction
 
 
 class Handbetrieb:
+    title = "Handbetrieb"
+
     def __init__(self, parent: tk.Tk, on_close, link: ManualLink | None, snapshot: Snapshot | None, *,
                  home_all=None, stop_home=None, home_status=None):
         self.window = tk.Toplevel(parent)
-        self.window.title("RC2_4A · Handbetrieb")
+        self.window.title(f"RC2_4A · {self.title}")
         self.window.protocol("WM_DELETE_WINDOW", on_close)
         self.window.bind("<Escape>", self.stop_motion)
         self.window.bind("<FocusOut>", self.stop_motion)
@@ -141,38 +145,46 @@ class Handbetrieb:
             self.profile = blank_profile()
             self.report.set(f"Achsprofil konnte nicht geöffnet werden: {error}")
 
-        content = ttk.Frame(self.window, padding=16)
-        content.pack(fill="both", expand=True)
-        drives = ttk.Frame(content)
+        page = ScrollPage(self.window)
+        content = page.content
+        ttk.Label(content, text=self.title, style="Title.TLabel").pack(anchor="w", pady=(0, 10))
+        drives = ttk.LabelFrame(content, text="Antriebe", padding=10)
         drives.pack(fill="x", pady=(0, 8))
         self.drive_action = tk.StringVar(master=self.window, value="Antriebe ein")
         self.drive_status = tk.StringVar(master=self.window)
         self.drive_button = ttk.Button(
             drives, textvariable=self.drive_action, command=self.toggle_drives, width=15
         )
-        self.drive_button.pack(side="left")
-        ttk.Label(drives, textvariable=self.drive_status).pack(side="left", padx=(8, 0))
+        self.drive_button.grid(row=0, column=0, sticky="w")
+        drives.columnconfigure(1, weight=1)
+        status = ttk.Label(drives, textvariable=self.drive_status, wraplength=390, style="Muted.TLabel")
+        status.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        wrap_label(status, 560, inset=20)
         if home_all is not None:
             self.home_button = ttk.Button(drives, text="Home All", command=home_all)
-            self.home_button.pack(side="right", padx=(8, 0))
-            ttk.Label(content, textvariable=home_status, wraplength=430).pack(anchor="w", pady=(0, 8))
+            self.home_button.grid(row=0, column=2, sticky="e", padx=(8, 0))
+            status = ttk.Label(drives, textvariable=home_status, wraplength=430, style="Muted.TLabel")
+            status.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+            wrap_label(status, 560, inset=20)
         jog = self.jog = ttk.LabelFrame(content, text="Achse verfahren", padding=10)
         jog.pack(fill="x")
+        jog.columnconfigure((1, 2), weight=1)
         chooser = self.axis_chooser = ttk.Combobox(jog, textvariable=self.axis, values=AXES, width=8, state="readonly")
         chooser.grid(row=0, column=0, sticky="w")
         chooser.bind("<<ComboboxSelected>>", self.select_axis)
-        ttk.Label(jog, textvariable=self.position, font=("Segoe UI", 17, "bold")).grid(
+        ttk.Label(jog, textvariable=self.position, style="Position.TLabel").grid(
             row=0, column=1, columnspan=3, sticky="w", padx=8
         )
         self.reference_button = ttk.Button(jog, text="Referenzfahrt", command=lambda: self.start_motion(True, 1))
         self.reference_button.grid(row=1, column=0, columnspan=3, sticky="ew", padx=(0, 6), pady=6)
         self.zero_button = ttk.Button(jog, text="Position als Nullpunkt setzen", command=self.set_manual_zero)
         self.zero_button.grid(row=1, column=0, columnspan=3, sticky="ew", padx=(0, 6), pady=6)
-        ttk.Button(jog, text="Stopp", command=self.stop_motion).grid(row=1, column=3, sticky="ew")
+        ttk.Button(jog, text="Stopp", command=self.stop_motion, style="Stop.TButton").grid(
+            row=1, column=3, sticky="ew"
+        )
 
         directions = ttk.Frame(jog)
         directions.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(0, 4))
-        ttk.Style(self.window).configure("Jog.TButton", font=("Segoe UI", 16, "bold"), padding=(10, 8))
         self.jog_buttons = tuple(ttk.Button(directions, text=sign, style="Jog.TButton") for sign in ("−", "+"))
         for column, button in enumerate(self.jog_buttons):
             directions.columnconfigure(column, weight=1, uniform="jog")
@@ -183,17 +195,18 @@ class Handbetrieb:
             button.bind("<Leave>", self.stop_jog)
 
         self.jog_hint = tk.StringVar(master=self.window)
-        ttk.Label(jog, textvariable=self.jog_hint, wraplength=600).grid(
-            row=3, column=0, columnspan=4, sticky="w"
-        )
+        hint = ttk.Label(jog, textvariable=self.jog_hint, wraplength=500, style="Muted.TLabel")
+        hint.grid(row=3, column=0, columnspan=4, sticky="ew")
+        wrap_label(hint, 560, inset=20)
         self.capture_buttons = []
         for column, (caption, field) in enumerate((("Als Software-Min. speichern", "minimum"), ("Als Software-Max. speichern", "maximum"))):
             button = ttk.Button(jog, text=caption, command=lambda name=field: self.capture(name))
             button.grid(row=4, column=2 * column, columnspan=2, sticky="ew", padx=(0, 6), pady=4)
             self.capture_buttons.append(button)
-        ttk.Label(jog, textvariable=self.bounds).grid(row=5, column=0, columnspan=4, sticky="w")
-        ttk.Label(jog, textvariable=self.status, wraplength=600).grid(row=6, column=0, columnspan=4, sticky="w", pady=(5, 0))
-        ttk.Label(jog, textvariable=self.report, wraplength=600).grid(row=7, column=0, columnspan=4, sticky="w")
+        for row, variable in enumerate((self.bounds, self.status, self.report), start=5):
+            label = ttk.Label(jog, textvariable=variable, wraplength=500)
+            label.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(3, 0))
+            wrap_label(label, 560, inset=20)
 
         self.temperatures = []
         self.inputs = []
@@ -201,6 +214,7 @@ class Handbetrieb:
         self.output_buttons = []
         self.build_extras(content)
         self.select_axis()
+        page.fit(690)
 
     def build_extras(self, content):
         temperatures = ttk.LabelFrame(content, text="Motorgehäuse · Temperatur in °C", padding=10)
@@ -209,7 +223,9 @@ class Handbetrieb:
             temperatures.columnconfigure(column, weight=1)
             ttk.Label(temperatures, text=axis).grid(row=0, column=column)
             value = tk.StringVar(master=self.window, value=EMPTY)
-            ttk.Label(temperatures, textvariable=value, width=9, anchor="center").grid(row=1, column=column)
+            ttk.Label(temperatures, textvariable=value, width=9, anchor="center", style="Reading.TLabel").grid(
+                row=1, column=column, sticky="ew", padx=3, pady=(3, 0)
+            )
             self.temperatures.append(value)
 
         inputs = ttk.LabelFrame(content, text="Digitale Eingänge", padding=10)
@@ -218,15 +234,20 @@ class Handbetrieb:
             inputs.columnconfigure(column, weight=1)
             ttk.Label(inputs, text=pin).grid(row=0, column=column)
             value = tk.StringVar(master=self.window, value=EMPTY)
-            ttk.Label(inputs, textvariable=value, width=7, anchor="center").grid(row=1, column=column)
+            ttk.Label(inputs, textvariable=value, width=5, anchor="center", style="Reading.TLabel").grid(
+                row=1, column=column, sticky="ew", padx=3, pady=(3, 0)
+            )
             self.inputs.append(value)
 
         outputs = ttk.LabelFrame(content, text="Digitale Ausgänge", padding=10)
         outputs.pack(fill="x")
+        outputs.columnconfigure(0, weight=1)
         for index, label in enumerate(("DO 1 · D8 · Ventil", "DO 2 · D9 · Lüfter", "DO 3 · D10 · Pumpe")):
             ttk.Label(outputs, text=label).grid(row=index, column=0, sticky="w", padx=(0, 8))
             value = tk.StringVar(master=self.window, value=EMPTY)
-            ttk.Label(outputs, textvariable=value, width=8).grid(row=index, column=1)
+            ttk.Label(outputs, textvariable=value, width=8, anchor="center", style="Reading.TLabel").grid(
+                row=index, column=1, padx=4
+            )
             self.outputs.append(value)
             for column, enabled in enumerate((True, False), start=2):
                 button = ttk.Button(

@@ -7,7 +7,6 @@ from threading import Event, Thread
 from time import monotonic, monotonic_ns
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
 
 from achs_ib import AchsInbetriebnahme
 from achsprofil import load_profile, profile_path
@@ -15,6 +14,7 @@ from home_all import JOB_ACTIVE, home_all_arguments, required_fifth, teach_refer
 from inform_job import InformJob, JobMove, JobOutput, JobWait, append_cube_waypoint, insert_job_output, load_job
 from manuell import Handbetrieb, job_fault_text
 from manuell_link import ManualLink, Snapshot
+from oberflaeche import BACKGROUND, FIELD, ORANGE, TEXT, ScrollPage, configure_theme, scrollbar_feed, wrap_label
 from teach_betrieb import TeachBetrieb
 
 try:
@@ -53,8 +53,7 @@ class Bedienung:
         self.job_lease_timer = None
         self.input_bits = ""
         root.title("RC2_4A · Bedienoberfläche")
-        root.geometry("920x640")
-        root.minsize(650, 420)
+        configure_theme(root)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.port = tk.StringVar()
@@ -66,29 +65,30 @@ class Bedienung:
         self.job_execution_status = tk.StringVar(value="INFORM-Datei laden, um einen Job auszuführen.")
         self.home_status = tk.StringVar(value="Home All referenziert A4, danach A1–A3.")
 
-        layout = ttk.Frame(root, padding=20)
-        layout.pack(fill="both", expand=True)
-        ttk.Label(layout, text="RC2_4A", font=("Segoe UI", 23, "bold")).pack(anchor="w")
+        page = ScrollPage(root, padding=20)
+        layout = page.content
+        ttk.Label(layout, text="RC2_4A", style="Title.TLabel").pack(anchor="w")
 
         connection = ttk.LabelFrame(layout, text="USB-Verbindung", padding=12)
         connection.pack(fill="x", pady=(12, 12))
         ttk.Label(connection, text="COM-Port").grid(row=0, column=0, padx=(0, 8))
-        self.ports = ttk.Combobox(connection, textvariable=self.port, state="readonly", width=16)
+        self.ports = ttk.Combobox(connection, textvariable=self.port, state="readonly", width=8)
         self.ports.grid(row=0, column=1, sticky="ew")
         self.refresh_button = ttk.Button(connection, text="Aktualisieren", command=self.refresh_ports)
         self.refresh_button.grid(row=0, column=2, padx=8)
-        self.connect_button = ttk.Button(connection, text="Verbinden", command=self.connect)
+        self.connect_button = ttk.Button(connection, text="Verbinden", command=self.connect, style="Primary.TButton")
         self.connect_button.grid(row=0, column=3)
         self.disconnect_button = ttk.Button(connection, text="Trennen", command=self.disconnect, state="disabled")
         self.disconnect_button.grid(row=0, column=4, padx=(8, 0))
         ttk.Label(connection, text="Firmware").grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.firmware_choice = ttk.Combobox(
-            connection, textvariable=self.firmware, values=(FACTORY_MODE, RC2_MODE), state="readonly"
+            connection, textvariable=self.firmware, values=(FACTORY_MODE, RC2_MODE), state="readonly", width=1
         )
         self.firmware_choice.grid(row=1, column=1, columnspan=4, sticky="ew", pady=(8, 0))
         status_label = ttk.Label(connection, textvariable=self.connection_status, wraplength=550)
-        status_label.grid(row=2, column=0, columnspan=5, sticky="w", pady=(10, 0))
-        ttk.Label(connection, textvariable=self.supply_voltage).grid(
+        status_label.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(10, 0))
+        wrap_label(status_label, 740, inset=24)
+        ttk.Label(connection, textvariable=self.supply_voltage, style="Muted.TLabel").grid(
             row=3, column=0, columnspan=5, sticky="w", pady=(4, 0)
         )
         connection.columnconfigure(1, weight=1)
@@ -107,22 +107,40 @@ class Bedienung:
         header.pack(fill="x")
         self.load_job_button = ttk.Button(header, text="INFORM-Datei laden …", command=self.open_job)
         self.load_job_button.pack(side="right")
-        ttk.Label(header, textvariable=self.job_summary, font=("Segoe UI", 10, "bold")).pack(side="left")
-        ttk.Label(jobs, textvariable=self.job_path).pack(fill="x", pady=(4, 8))
-        self.preview = ScrolledText(jobs, wrap="none", height=12, padx=10, pady=8, font="TkFixedFont")
-        scrollbar = ttk.Scrollbar(jobs, orient="horizontal", command=self.preview.xview)
-        scrollbar.pack(side="bottom", fill="x")
-        self.preview.configure(state="disabled", xscrollcommand=scrollbar.set)
-        self.preview.pack(fill="both", expand=True)
+        summary = ttk.Label(header, textvariable=self.job_summary, style="Strong.TLabel", wraplength=340)
+        summary.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        wrap_label(summary, 590, inset=self.load_job_button.winfo_reqwidth() + 8)
+        path = ttk.Label(jobs, textvariable=self.job_path, style="Muted.TLabel", wraplength=550)
+        path.pack(fill="x", pady=(4, 8))
+        wrap_label(path, 850, inset=24)
+        preview = ttk.Frame(jobs)
+        preview.columnconfigure(0, weight=1)
+        preview.rowconfigure(0, weight=1)
+        self.preview = tk.Text(preview, wrap="none", height=6, width=1, padx=10, pady=8, font="TkFixedFont",
+                               background=FIELD, foreground=TEXT, selectbackground=ORANGE,
+                               selectforeground=BACKGROUND, highlightbackground=FIELD,
+                               highlightcolor=ORANGE, highlightthickness=1, relief="flat")
+        xbar = ttk.Scrollbar(preview, orient="horizontal", command=self.preview.xview)
+        ybar = ttk.Scrollbar(preview, orient="vertical", command=self.preview.yview)
+        xbar.grid(row=1, column=0, sticky="ew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        self.preview.configure(state="disabled", xscrollcommand=scrollbar_feed(xbar), yscrollcommand=scrollbar_feed(ybar))
+        self.preview.grid(row=0, column=0, sticky="nsew")
         actions = ttk.Frame(jobs)
-        actions.pack(fill="x", pady=(8, 0))
-        ttk.Label(jobs, textvariable=self.job_execution_status, wraplength=580).pack(anchor="w", pady=(4, 0))
-        self.run_job_button = ttk.Button(actions, text="RC2-Job ausführen", command=self.execute_job, state="disabled")
+        actions.pack(fill="x", pady=(0, 8))
+        status = ttk.Label(jobs, textvariable=self.job_execution_status, wraplength=520)
+        status.pack(fill="x", pady=(0, 8))
+        wrap_label(status, 850, inset=24)
+        self.run_job_button = ttk.Button(actions, text="RC2-Job ausführen", command=self.execute_job,
+                                         state="disabled", style="Primary.TButton")
         self.run_job_button.pack(side="right")
-        self.stop_job_button = ttk.Button(actions, text="Job stoppen", command=self.stop_job, state="disabled")
+        self.stop_job_button = ttk.Button(actions, text="Job stoppen", command=self.stop_job,
+                                          state="disabled", style="Stop.TButton")
         self.stop_job_button.pack(side="right", padx=(0, 8))
+        preview.pack(fill="both", expand=True)
 
         self.refresh_ports()
+        page.fit(940, 680)
         root.after(80, self.poll_connection)
 
     def refresh_ports(self):
