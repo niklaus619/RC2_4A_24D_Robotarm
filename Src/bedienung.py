@@ -7,7 +7,10 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
+from achs_ib import AchsInbetriebnahme
 from inform_job import load_job
+from manuell import Handbetrieb
+from manuell_link import ManualLink, Snapshot
 
 try:
     from serial.tools.list_ports import comports
@@ -19,17 +22,27 @@ else:
     from roboter_usb import monitor_connection
 
 
+FACTORY_MODE = "Hersteller-Firmware (passiv)"
+RC2_MODE = "RC2_4A-Firmware"
+
+
 class Bedienung:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.events: Queue[tuple[str, str]] = Queue()
+        self.events: Queue[tuple[str, str | Snapshot]] = Queue()
         self.stop: Event | None = None
+        self.axis_dialog: AchsInbetriebnahme | None = None
+        self.manual_dialog: Handbetrieb | None = None
+        self.manual_link: ManualLink | None = None
+        self.snapshot: Snapshot | None = None
+        self.input_bits = ""
         root.title("RC2_4A · Bedienoberfläche")
         root.geometry("920x640")
         root.minsize(650, 420)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.port = tk.StringVar()
+        self.firmware = tk.StringVar(value=FACTORY_MODE)
         self.connection_status = tk.StringVar(value="Getrennt")
         self.job_summary = tk.StringVar(value="Keine INFORM-Datei geladen")
         self.job_path = tk.StringVar()
@@ -49,12 +62,23 @@ class Bedienung:
         self.connect_button.grid(row=0, column=3)
         self.disconnect_button = ttk.Button(connection, text="Trennen", command=self.disconnect, state="disabled")
         self.disconnect_button.grid(row=0, column=4, padx=(8, 0))
+        ttk.Label(connection, text="Firmware").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.firmware_choice = ttk.Combobox(
+            connection, textvariable=self.firmware, values=(FACTORY_MODE, RC2_MODE), state="readonly"
+        )
+        self.firmware_choice.grid(row=1, column=1, columnspan=4, sticky="ew", pady=(8, 0))
         status_label = ttk.Label(connection, textvariable=self.connection_status, wraplength=550)
-        status_label.grid(row=1, column=0, columnspan=5, sticky="w", pady=(10, 0))
+        status_label.grid(row=2, column=0, columnspan=5, sticky="w", pady=(10, 0))
         connection.columnconfigure(1, weight=1)
         self.ports.bind("<<ComboboxSelected>>", lambda _event: self.update_controls())
+        ttk.Button(connection, text="Einstellungen …", command=self.open_axis_dialog).grid(
+            row=2, column=5, sticky="e", padx=(10, 0), pady=(8, 0)
+        )
+        ttk.Button(connection, text="Handbetrieb …", command=self.open_manual_dialog).grid(
+            row=0, column=5, sticky="e", padx=(10, 0)
+        )
 
-        jobs = ttk.LabelFrame(layout, text="INFORM-Job", padding=12)
+        jobs = ttk.LabelFrame(layout, text="INFORM-Job · Lokale Vorschau", padding=12)
         jobs.pack(fill="both", expand=True)
         header = ttk.Frame(jobs)
         header.pack(fill="x")
@@ -91,6 +115,7 @@ class Bedienung:
         busy = self.stop is not None
         available = comports is not None
         self.ports.configure(state="readonly" if available and not busy else "disabled")
+        self.firmware_choice.configure(state="readonly" if available and not busy else "disabled")
         self.refresh_button.configure(state="normal" if available and not busy else "disabled")
         self.connect_button.configure(state="normal" if self.port.get() and not busy else "disabled")
         self.disconnect_button.configure(state="normal" if busy and not self.stop.is_set() else "disabled")
@@ -100,13 +125,24 @@ class Bedienung:
         if not device or self.stop is not None:
             return
         self.stop = Event()
+        factory = self.firmware.get() == FACTORY_MODE
+        self.manual_link = None if factory else ManualLink()
+        if self.manual_dialog is not None:
+            self.manual_dialog.set_link(self.manual_link)
         self.connection_status.set(f"Prüfe {device} …")
         self.update_controls()
-        Thread(target=monitor_connection, args=(device, self.stop, self.events), daemon=True).start()
+        Thread(
+            target=monitor_connection,
+            args=(device, self.stop, self.events),
+            kwargs={"factory": factory, "manual": self.manual_link},
+            daemon=True,
+        ).start()
 
     def disconnect(self):
         if self.stop is not None:
+            self.clear_manual_connection()
             self.stop.set()
+            self.show_inputs("")
             self.connection_status.set("Verbindung wird getrennt …")
             self.update_controls()
 
@@ -117,13 +153,61 @@ class Bedienung:
             except Empty:
                 break
             if kind == "closed":
+                self.clear_manual_connection()
+                self.show_inputs("")
                 if self.stop.is_set():
                     self.connection_status.set("Getrennt")
                 self.stop = None
                 self.update_controls()
             elif not self.stop.is_set():
-                self.connection_status.set(detail)
+                if kind == "inputs":
+                    self.show_inputs(detail)
+                elif kind == "snapshot":
+                    self.snapshot = detail
+                    self.show_inputs(detail.inputs)
+                    if self.manual_dialog is not None:
+                        self.manual_dialog.show(detail)
+                else:
+                    self.connection_status.set(detail)
         self.root.after(80, self.poll_connection)
+
+    def show_inputs(self, bits: str):
+        self.input_bits = bits
+        if self.axis_dialog is not None:
+            self.axis_dialog.show_inputs(bits)
+
+    def open_axis_dialog(self):
+        if self.manual_dialog is not None:
+            self.close_manual_dialog()
+        if self.axis_dialog is None:
+            self.axis_dialog = AchsInbetriebnahme(self.root, self.close_axis_dialog)
+            self.axis_dialog.show_inputs(self.input_bits)
+        self.axis_dialog.window.lift()
+
+    def close_axis_dialog(self):
+        self.axis_dialog.window.destroy()
+        self.axis_dialog = None
+
+    def open_manual_dialog(self):
+        if self.axis_dialog is not None:
+            self.axis_dialog.window.lift()
+            return
+        if self.manual_dialog is None:
+            self.manual_dialog = Handbetrieb(self.root, self.close_manual_dialog, self.manual_link, self.snapshot)
+        self.manual_dialog.window.lift()
+
+    def close_manual_dialog(self):
+        self.manual_dialog.stop_motion()
+        self.manual_dialog.window.destroy()
+        self.manual_dialog = None
+
+    def clear_manual_connection(self):
+        if self.manual_link is not None:
+            self.manual_link.stop()
+        self.manual_link = None
+        self.snapshot = None
+        if self.manual_dialog is not None:
+            self.manual_dialog.set_link(None)
 
     def open_job(self):
         selected = filedialog.askopenfilename(
@@ -147,6 +231,7 @@ class Bedienung:
         self.preview.see("1.0")
 
     def close(self):
+        self.clear_manual_connection()
         if self.stop is not None:
             self.stop.set()
         self.root.destroy()

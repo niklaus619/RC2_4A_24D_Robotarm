@@ -1,17 +1,21 @@
 #include <Arduino.h>
 #include <string.h>
+#include "manual.h"
+
+// Reihenfolge entsprechend INPUT_PINS in achsprofil.py.
+extern const uint8_t EndstopPins[] = {3, 2, 14, 15, 18, 19, A13, A14, A15};
 
 namespace {
 constexpr unsigned long SerialBaud = 115200;
 constexpr char ProbePrefix[] = "RC2_4A? ";
+constexpr char InputsPrefix[] = "RC2_IO? ";
 constexpr size_t PrefixLength = sizeof(ProbePrefix) - 1;
+static_assert(sizeof(InputsPrefix) == sizeof(ProbePrefix), "Command prefix length mismatch");
 constexpr size_t TokenLength = 16;
 constexpr uint8_t ValvePin = 8;
 constexpr uint8_t FanPin = 9;
 constexpr uint8_t PumpPin = 10;
-constexpr uint8_t DriverEnablePins[] = {38, 56, 62, 24, 30};
-
-char line[PrefixLength + TokenLength + 2];
+char line[128];
 size_t length = 0;
 bool overflow = false;
 
@@ -21,8 +25,13 @@ void setOutput(uint8_t pin, uint8_t level) {
 }
 
 void handleLine() {
-    if (overflow || length != PrefixLength + TokenLength ||
-        memcmp(line, ProbePrefix, PrefixLength) != 0) {
+    if (overflow) {
+        return;
+    }
+    line[length] = '\0';
+    if (handleManual(line) || length != PrefixLength + TokenLength) return;
+    const bool readInputs = memcmp(line, InputsPrefix, PrefixLength) == 0;
+    if (!readInputs && memcmp(line, ProbePrefix, PrefixLength) != 0) {
         return;
     }
     for (size_t i = PrefixLength; i < length; ++i) {
@@ -33,24 +42,32 @@ void handleLine() {
         }
     }
     line[length] = '\0';
-    Serial.print(F("RC2_4A/1 "));
-    Serial.println(line + PrefixLength);
+    Serial.print(readInputs ? F("RC2_IO/1 ") : F("RC2_4A/1 "));
+    Serial.print(line + PrefixLength);
+    if (readInputs) {
+        Serial.write(' ');
+        for (uint8_t pin : EndstopPins) {
+            Serial.write(digitalRead(pin) == HIGH ? '1' : '0');
+        }
+    }
+    Serial.println();
 }
 }  // namespace
 
 void setup() {
-    // RAMPS-Treiberausgänge deaktivieren und MOSFETs ausschalten.
-    for (uint8_t pin : DriverEnablePins) {
-        setOutput(pin, HIGH);
-    }
+    setupManual();
     setOutput(ValvePin, LOW);
     setOutput(FanPin, LOW);
     setOutput(PumpPin, LOW);
+    for (uint8_t pin : EndstopPins) {
+        pinMode(pin, INPUT_PULLUP);
+    }
     Serial.begin(SerialBaud);
 }
 
 void loop() {
     while (Serial.available()) {
+        updateMotion();
         const char character = static_cast<char>(Serial.read());
         if (character == '\n') {
             if (length != 0 && line[length - 1] == '\r') {
@@ -65,4 +82,5 @@ void loop() {
             overflow = true;
         }
     }
+    updateMotion();
 }
