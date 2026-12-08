@@ -77,6 +77,8 @@ RC2_MOVEJ C00001
 RC2_DOUT DO1 OFF
 ```
 
+`RC2_WAIT 5000` hält den Job zwischen zwei Schritten für fünf Sekunden an. Der Wert steht in Millisekunden. Ventil und Pumpe behalten während der Pause ihren Schaltzustand. **Job stoppen** bricht auch während der Pause den Ablauf ab.
+
 ### Geschwindigkeit im JBI-Job
 
 Unter **Einstellungen → Antrieb und Inbetriebnahme** stehen zwei Werte pro Achse in Schritten pro Sekunde. Die **Jograte** gilt im Handbetrieb und bei der Referenzfahrt, auch beim Start eines Jobs. Die Feinanfahrt am Referenzschalter verwendet weiterhin ein Fünftel der Jograte. Die **Produktionsgeschwindigkeit** gilt für die Fahrten zu den Teach-Punkten im JBI-Job.

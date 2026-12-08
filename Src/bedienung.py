@@ -4,7 +4,7 @@ from collections import deque
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, monotonic_ns
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -12,7 +12,7 @@ from tkinter.scrolledtext import ScrolledText
 from achs_ib import AchsInbetriebnahme
 from achsprofil import load_profile, profile_path
 from home_all import JOB_ACTIVE, home_all_arguments, required_fifth, teach_references
-from inform_job import InformJob, JobOutput, append_cube_waypoint, insert_job_output, load_job
+from inform_job import InformJob, JobMove, JobOutput, JobWait, append_cube_waypoint, insert_job_output, load_job
 from manuell import Handbetrieb, job_fault_text
 from manuell_link import ManualLink, Snapshot
 from teach_betrieb import TeachBetrieb
@@ -46,8 +46,9 @@ class Bedienung:
         self.active_job_id: int | None = None
         self.job_name = ""
         self.job_profile = {}
-        self.job_steps: deque[tuple[int, ...] | JobOutput] = deque()
+        self.job_steps: deque[tuple[int, ...] | JobOutput | JobWait] = deque()
         self.job_pending_output: JobOutput | None = None
+        self.job_wait_until: int | None = None
         self.job_stopping = False
         self.job_lease_timer = None
         self.input_bits = ""
@@ -289,6 +290,7 @@ class Bedienung:
         self.cancel_job_lease()
         self.job_steps.clear()
         self.job_pending_output = None
+        self.job_wait_until = None
         self.job_stopping = False
         self.manual_link = None
         self.snapshot = None
@@ -405,8 +407,8 @@ class Bedienung:
                 if job.references and job.references != teach_references(profile):
                     raise ValueError("Die Teach-Punkte gehören zu einem anderen Achsprofil.")
                 steps.extend(
-                    step if isinstance(step, JobOutput)
-                    else home_all_arguments(profile, step.steps, production_percent=step.speed_percent)
+                    home_all_arguments(profile, step.steps, production_percent=step.speed_percent)
+                    if isinstance(step, JobMove) else step
                     for step in job.steps
                 )
         except (OSError, ValueError, OverflowError) as error:
@@ -457,6 +459,9 @@ class Bedienung:
     def stop_job(self):
         if self.active_job_id is None or self.manual_link is None or self.job_stopping:
             return
+        if self.job_wait_until is not None:
+            self.finish_job(f"{self.job_name} gestoppt.")
+            return
         self.cancel_job_lease()
         self.manual_link.stop()
         self.job_stopping = True
@@ -466,6 +471,13 @@ class Bedienung:
 
     def handle_job_snapshot(self, snapshot: Snapshot):
         if self.active_job_id is None:
+            return
+        if self.job_wait_until is not None:
+            if snapshot.drives_enabled is not True or snapshot.pose is None or snapshot.job_status in JOB_ACTIVE:
+                self.finish_job(f"{self.job_name} abgebrochen. Stillstand oder Antriebsfreigabe fehlen.")
+            elif monotonic_ns() >= self.job_wait_until:
+                self.job_wait_until = None
+                self.advance_job(snapshot)
             return
         if self.job_pending_output is not None:
             if self.job_stopping:
@@ -510,6 +522,12 @@ class Bedienung:
             self.finish_job(f"{self.job_name} abgebrochen. Stillstand oder Antriebsfreigabe fehlen.")
             return
         step = self.job_steps.popleft()
+        if isinstance(step, JobWait):
+            self.cancel_job_lease()
+            self.manual_link.stop()
+            self.job_wait_until = monotonic_ns() + step.milliseconds * 1_000_000
+            self.set_job_status(f"{self.job_name} · {step.label}.")
+            return
         try:
             if isinstance(step, JobOutput):
                 self.active_job_id = self.manual_link.start_job_output(step.channel, step.enabled)
@@ -519,6 +537,9 @@ class Bedienung:
                 self.active_job_id = self.manual_link.start_job(step, positioning=True)
         except RuntimeError as error:
             self.finish_job(f"{self.job_name} abgebrochen. {error}")
+        else:
+            if self.job_lease_timer is None:
+                self.renew_job_lease()
 
     def finish_job(self, status: str):
         self.set_job_status(status)
@@ -528,6 +549,7 @@ class Bedienung:
         self.active_job_id = None
         self.job_steps.clear()
         self.job_pending_output = None
+        self.job_wait_until = None
         self.job_stopping = False
         self.update_job_controls()
 

@@ -12,6 +12,7 @@ POSITION = re.compile(r"^\s*(?:C|BC|EC|P|BP|EX)\d+\s*=", re.IGNORECASE)
 CUBE_POSITION = re.compile(r"(C\d{5})=(-?\d+),(-?\d+),(-?\d+),(-?\d+)")
 CUBE_MOVE = re.compile(r"RC2_MOVEJ\s+(C[0-9]{5})(?:\s+VJ=(\S+))?")
 JOB_OUTPUT = re.compile(r"RC2_DOUT\s+DO([13])\s+(ON|OFF)")
+JOB_WAIT = re.compile(r"RC2_WAIT\s+([0-9]+)")
 OUTPUT_LABELS = {0: "Ventil", 2: "Pumpe"}
 VJ_VALUE = re.compile(r"[0-9]{1,3}(?:[.,][0-9]{1,2})?")
 CUBE_REFERENCES = re.compile(r"///RC2REF (\d+),(\d+),(\d+),(\d+)")
@@ -34,6 +35,15 @@ class JobOutput:
 
 
 @dataclass(frozen=True)
+class JobWait:
+    milliseconds: int
+
+    @property
+    def label(self) -> str:
+        return f"Warten {self.milliseconds} ms"
+
+
+@dataclass(frozen=True)
 class InformJob:
     path: Path
     name: str
@@ -41,7 +51,7 @@ class InformJob:
     positions: int
     instructions: int
     home_all: bool
-    steps: tuple[JobMove | JobOutput, ...] = ()
+    steps: tuple[JobMove | JobOutput | JobWait, ...] = ()
     references: tuple[int, ...] = ()
 
     @property
@@ -74,6 +84,11 @@ def cube_sequence(position_lines: list[str], instructions: list[str]):
         if output := JOB_OUTPUT.fullmatch(line):
             steps.append(JobOutput(int(output[1]) - 1, output[2] == "ON"))
             continue
+        if wait := JOB_WAIT.fullmatch(line):
+            steps.append(JobWait(int(wait[1])))
+            continue
+        if line.split()[0] == "RC2_WAIT":
+            raise ValueError("RC2_WAIT benötigt eine ganze Anzahl Millisekunden, z. B. RC2_WAIT 5000.")
         move = CUBE_MOVE.fullmatch(line)
         if move is None or move[1] not in points:
             return None

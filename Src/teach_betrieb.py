@@ -6,7 +6,7 @@ from tkinter import ttk
 
 from achsprofil import SLOTS, limit_value
 from home_all import JOB_ACTIVE, TEACH_AXES, teach_pose
-from inform_job import JobOutput, OUTPUT_LABELS
+from inform_job import JobMove, JobOutput, OUTPUT_LABELS
 from kinematik import jog_arguments, load_geometry
 from manuell import Handbetrieb, job_fault_text
 
@@ -105,11 +105,11 @@ class TeachBetrieb(Handbetrieb):
         self.table.delete(*self.table.get_children())
         if job is not None:
             for index, step in enumerate(job.steps, start=1):
-                if isinstance(step, JobOutput):
-                    values = (step.label,)
-                else:
+                if isinstance(step, JobMove):
                     values = ("Position", *(self.axis_value(axis, steps)
                                             for axis, steps in zip(TEACH_AXES, step.steps)))
+                else:
+                    values = (step.label,)
                 item = self.table.insert("", "end", text=str(index), values=values)
                 self.table.see(item)
         self.refresh_controls()
