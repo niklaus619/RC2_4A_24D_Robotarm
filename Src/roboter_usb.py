@@ -1,5 +1,6 @@
 """Öffnet die USB-Verbindung zur Hersteller- oder RC2_4A-Firmware."""
 
+from dataclasses import replace
 from queue import Queue
 from secrets import token_hex
 from threading import Event
@@ -7,7 +8,7 @@ from time import monotonic
 
 import serial
 
-from achsprofil import INPUT_PINS
+from achsprofil import FIFTH_DRIVER_INDEX, INPUT_PINS
 from manuell_link import ManualLink, Snapshot, parse_snapshot
 
 BAUD_RATE = 115200
@@ -66,9 +67,15 @@ def probe(port: serial.Serial, stop: Event, timeout: float) -> bool:
 
 
 def read_manual(port: serial.Serial, link: ManualLink, view: str, *, commands: bool) -> Snapshot | None:
-    slot, request = link.take()
+    slot, request, request_id = link.take()
+    if slot == FIFTH_DRIVER_INDEX and view not in ("RC2_VIEW5", "RC2_VIEW6", "RC2_VIEW7", "RC2_VIEW8"):
+        slot = 0
     port.write((request if commands else b"") + f"{view} {slot}\n".encode("ascii"))
-    return parse_snapshot(port.read_until(b"\n", size=120), slot)
+    snapshot = parse_snapshot(port.read_until(b"\n", size=160), slot)
+    if snapshot is not None and commands and request_id is not None:
+        # Die Statusabfrage folgt dem Fahrbefehl im selben seriellen Datenstrom.
+        return replace(snapshot, request_id=request_id)
+    return snapshot
 
 
 def monitor_connection(
@@ -97,7 +104,7 @@ def monitor_connection(
                 return
             events.put(("ready", f"Verbunden mit {device} · Firmware-Protokoll 1"))
             if manual is not None:
-                for view in ("RC2_VIEW3", "RC2_VIEW2", "RC2_VIEW"):
+                for view in ("RC2_VIEW8", "RC2_VIEW7", "RC2_VIEW6", "RC2_VIEW5", "RC2_VIEW4", "RC2_VIEW3", "RC2_VIEW2", "RC2_VIEW"):
                     if stop.is_set():
                         return
                     snapshot = read_manual(port, manual, view, commands=False)

@@ -4,4 +4,5 @@
 
 void setupManual();
 void updateMotion();
+bool manualMotionActive();
 bool handleManual(char* line);

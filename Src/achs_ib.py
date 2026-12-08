@@ -5,8 +5,8 @@ from tkinter import messagebox, ttk
 
 from achsprofil import (
     AXES, DIRECTIONS, DRIVE_FIELDS, EMPTY, ENDSTOP_LABELS, ENDSTOPS, FIELDS,
-    INPUT_PINS, MAPPINGS, SEEK_DIRECTIONS, SLOT_IDS, SLOT_LABELS, UNITS,
-    blank_profile, load_profile, profile_path, save_profile,
+    INPUT_PINS, MAPPINGS, RAMP_FIELDS, SEEK_DIRECTIONS, SLOT_IDS, SLOT_LABELS, UNITS,
+    blank_profile, load_profile, profile_path, ramp_time, save_profile,
 )
 
 
@@ -70,10 +70,11 @@ class AchsInbetriebnahme:
 
         drives = ttk.LabelFrame(content, text="Antrieb und Inbetriebnahme", padding=10)
         drives.pack(fill="x", pady=(10, 8))
-        headers = ("Achse", "Treiberplatz", "Schritte / Einheit", "Jograte (Schr./s)", "Messweg", "Motor-DIR", "Ref.-Richtung")
+        headers = ("Achse", "Treiberplatz", "Schritte / Einheit", "Jograte (Schr./s)", "Messweg", "Motor-DIR", "Ref.-Richtung", "Rampeneditor")
         for column, heading in enumerate(headers):
             ttk.Label(drives, text=heading).grid(row=0, column=column, sticky="w", padx=4)
         choices = {"steckplatz": tuple(SLOT_LABELS.values()), "richtung": DIRECTIONS, "referenzrichtung": SEEK_DIRECTIONS}
+        self.ramp_labels = {}
         for row, axis in enumerate(AXES, start=1):
             ttk.Label(drives, text=axis).grid(row=row, column=0, sticky="w", padx=4)
             for column, field in enumerate(DRIVE_FIELDS, start=1):
@@ -83,8 +84,42 @@ class AchsInbetriebnahme:
                 else:
                     editor = ttk.Entry(drives, textvariable=value, width=12)
                 editor.grid(row=row, column=column, sticky="w", padx=4, pady=2)
+            self.ramp_labels[axis] = tk.StringVar(master=self.window, value=self.ramp_summary(axis))
+            ttk.Button(drives, textvariable=self.ramp_labels[axis], command=lambda selected=axis: self.edit_ramp(selected)).grid(
+                row=row, column=len(headers) - 1, sticky="ew", padx=4, pady=2
+            )
         ttk.Button(content, text="Achsprofil speichern", command=self.save).pack(anchor="w")
         ttk.Label(content, textvariable=self.save_message, wraplength=660).pack(anchor="w", pady=(6, 0))
+
+    def ramp_summary(self, axis: str) -> str:
+        rise, fall = (self.values[axis][field].get() for field in RAMP_FIELDS)
+        return f"{rise} / {fall} ms"
+
+    def edit_ramp(self, axis: str):
+        dialog = tk.Toplevel(self.window)
+        dialog.title(f"{axis} · Rampeneditor")
+        dialog.transient(self.window)
+        content = ttk.Frame(dialog, padding=12)
+        content.pack(fill="both", expand=True)
+        values = [tk.StringVar(master=dialog, value=self.values[axis][field].get()) for field in RAMP_FIELDS]
+        for index, (label, value) in enumerate(zip(("Anfahrzeit (ms)", "Bremszeit (ms)"), values)):
+            ttk.Label(content, text=label).grid(row=index, column=0, sticky="w", padx=(0, 8), pady=4)
+            ttk.Entry(content, textvariable=value, width=10).grid(row=index, column=1, pady=4)
+        ttk.Label(content, text="0 ms deaktiviert die jeweilige Rampe.").grid(row=2, columnspan=2, sticky="w", pady=4)
+
+        def apply():
+            try:
+                times = [ramp_time(value.get()) for value in values]
+            except ValueError as error:
+                messagebox.showerror("Ungültige Rampenzeit", str(error), parent=dialog)
+                return
+            for field, value in zip(RAMP_FIELDS, times):
+                self.values[axis][field].set(str(value))
+            self.ramp_labels[axis].set(self.ramp_summary(axis))
+            dialog.destroy()
+
+        ttk.Button(content, text="Übernehmen", command=apply).grid(row=3, column=1, sticky="e", pady=(6, 0))
+        dialog.grab_set()
 
     def show_inputs(self, bits: str):
         self.live_levels = dict(zip(INPUT_PINS, ("HIGH" if bit == "1" else "LOW" for bit in bits)))

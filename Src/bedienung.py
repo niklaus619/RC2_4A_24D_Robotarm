@@ -44,6 +44,7 @@ class Bedienung:
         self.port = tk.StringVar()
         self.firmware = tk.StringVar(value=FACTORY_MODE)
         self.connection_status = tk.StringVar(value="Getrennt")
+        self.supply_voltage = tk.StringVar(value="Versorgungsspannung — V")
         self.job_summary = tk.StringVar(value="Keine INFORM-Datei geladen")
         self.job_path = tk.StringVar()
 
@@ -69,6 +70,9 @@ class Bedienung:
         self.firmware_choice.grid(row=1, column=1, columnspan=4, sticky="ew", pady=(8, 0))
         status_label = ttk.Label(connection, textvariable=self.connection_status, wraplength=550)
         status_label.grid(row=2, column=0, columnspan=5, sticky="w", pady=(10, 0))
+        ttk.Label(connection, textvariable=self.supply_voltage).grid(
+            row=3, column=0, columnspan=5, sticky="w", pady=(4, 0)
+        )
         connection.columnconfigure(1, weight=1)
         self.ports.bind("<<ComboboxSelected>>", lambda _event: self.update_controls())
         ttk.Button(connection, text="Einstellungen …", command=self.open_axis_dialog).grid(
@@ -164,6 +168,9 @@ class Bedienung:
                     self.show_inputs(detail)
                 elif kind == "snapshot":
                     self.snapshot = detail
+                    voltage_mv = detail.measurements.voltage_mv if detail.measurements is not None else None
+                    voltage = "—" if voltage_mv is None else f"{voltage_mv / 1000:.2f}".replace(".", ",")
+                    self.supply_voltage.set(f"Versorgungsspannung {voltage} V")
                     self.show_inputs(detail.inputs)
                     if self.manual_dialog is not None:
                         self.manual_dialog.show(detail)
@@ -206,6 +213,7 @@ class Bedienung:
             self.manual_link.stop()
         self.manual_link = None
         self.snapshot = None
+        self.supply_voltage.set("Versorgungsspannung — V")
         if self.manual_dialog is not None:
             self.manual_dialog.set_link(None)
 

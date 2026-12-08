@@ -13,15 +13,19 @@ ENDSTOPS = ("referenz", "min_schalter", "max_schalter")
 ENDSTOP_LABELS = ("Referenzschalter", "Min-Schalter", "Max-Schalter")
 LIMIT_FIELDS = (*ENDSTOPS, "einheit", "minimum", "maximum")
 DRIVE_FIELDS = ("steckplatz", "schritte_pro_einheit", "jog_rate", "messweg", "richtung", "referenzrichtung")
-FIELDS = (*LIMIT_FIELDS, *DRIVE_FIELDS)
+RAMP_FIELDS = ("anfahrzeit_ms", "bremszeit_ms")
+FIELDS = (*LIMIT_FIELDS, *DRIVE_FIELDS, *RAMP_FIELDS)
 EMPTY = "—"
 MAPPINGS = (EMPTY, *(f"{pin} {level}" for pin in INPUT_PINS for level in ("LOW", "HIGH")))
 UNITS = (EMPTY, "°", "mm")
 SLOTS = (EMPTY, "X", "Y", "Z", "E0", "E1")
+FIFTH_DRIVER_INDEX = SLOTS.index("E1") - 1
 SLOT_LABELS = {slot: f"Steller {number}" if number else EMPTY for number, slot in enumerate(SLOTS)}
 SLOT_IDS = {label: slot for slot, label in SLOT_LABELS.items()}
 DIRECTIONS = (EMPTY, "Normal", "Invertiert")
 SEEK_DIRECTIONS = (EMPTY, "−", "+")
+MAX_JOG_RATE = 10000
+MAX_RAMP_MS = 5000
 
 
 def profile_path() -> Path:
@@ -31,6 +35,7 @@ def profile_path() -> Path:
 def blank_profile() -> dict[str, dict[str, str]]:
     defaults = dict.fromkeys(FIELDS, EMPTY) | {
         "minimum": "", "maximum": "", "schritte_pro_einheit": "", "jog_rate": "", "messweg": "",
+        "anfahrzeit_ms": "250", "bremszeit_ms": "250",
     }
     return {axis: defaults.copy() for axis in AXES}
 
@@ -44,11 +49,23 @@ def limit_value(text: str) -> float | None:
     return value
 
 
+def ramp_time(text: str) -> int:
+    try:
+        value = int(text)
+        if 0 <= value <= MAX_RAMP_MS:
+            return value
+    except ValueError:
+        pass
+    raise ValueError(f"Rampenzeiten müssen ganze Millisekunden von 0 bis {MAX_RAMP_MS} sein.")
+
+
 def validate_profile(profile: dict[str, dict[str, str]]) -> None:
     used: dict[str, tuple[str, str]] = {}
     slots = set()
     for axis in AXES:
         values = profile[axis]
+        for field in RAMP_FIELDS:
+            ramp_time(values[field])
         slot = values["steckplatz"]
         if slot not in SLOTS or values["richtung"] not in DIRECTIONS or values["referenzrichtung"] not in SEEK_DIRECTIONS:
             raise ValueError(f"{axis}: ungültige Antriebseinstellung.")
@@ -60,12 +77,12 @@ def validate_profile(profile: dict[str, dict[str, str]]) -> None:
             scale, rate, span = (limit_value(values[field]) for field in DRIVE_FIELDS[1:4])
             if (scale is not None and scale <= 0) or (span is not None and span <= 0):
                 raise ValueError
-            if rate is not None and (not rate.is_integer() or not 1 <= rate <= 400):
+            if rate is not None and (not rate.is_integer() or not 1 <= rate <= MAX_JOG_RATE):
                 raise ValueError
             if scale is not None and span is not None and not 1 <= scale * span <= 1000000:
                 raise ValueError
         except ValueError:
-            raise ValueError(f"{axis}: Schritte/Einheit und Messweg müssen positiv sein. Die Jograte muss zwischen 1 und 400 Schritten/s liegen. Der Messweg muss 1 bis 1 000 000 Schritte umfassen.") from None
+            raise ValueError(f"{axis}: Schritte/Einheit und Messweg müssen positiv sein. Die Jograte muss zwischen 1 und {MAX_JOG_RATE} Schritten/s liegen. Der Messweg muss 1 bis 1 000 000 Schritte umfassen.") from None
         for field in ENDSTOPS:
             mapping = values[field]
             if mapping not in MAPPINGS:

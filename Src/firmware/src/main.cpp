@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <string.h>
 #include "manual.h"
+#include "measurements.h"
 
 // Reihenfolge entsprechend INPUT_PINS in achsprofil.py.
 extern const uint8_t EndstopPins[] = {3, 2, 14, 15, 18, 19, A13, A14, A15};
@@ -63,6 +64,7 @@ void setup() {
         pinMode(pin, INPUT_PULLUP);
     }
     Serial.begin(SerialBaud);
+    setupMeasurements();
 }
 
 void loop() {
@@ -83,4 +85,5 @@ void loop() {
         }
     }
     updateMotion();
+    if (!manualMotionActive() && !Serial.available()) updateMeasurements();
 }

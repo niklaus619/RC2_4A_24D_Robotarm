@@ -7,24 +7,30 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from achsprofil import (
-    AXES, EMPTY, INPUT_PINS, SLOTS, blank_profile, limit_value, load_profile, profile_path, save_profile,
+    AXES, EMPTY, FIFTH_DRIVER_INDEX, INPUT_PINS, RAMP_FIELDS, SLOTS, blank_profile, limit_value,
+    load_profile, profile_path, ramp_time, save_profile,
 )
 from manuell_link import ManualLink, Snapshot
 
 
 STATUS_TEXT = {
     "BEREIT": "Bereit", "FAEHRT": "Achse fährt", "STOPP": "Angehalten",
+    "BREMST": "Achse bremst",
     "REFERENZ_FEHLT": "Achse zuerst referenzieren", "REFERENZ_OK": "Referenzpunkt bei 0 gesetzt",
+    "NULLPUNKT_OK": "Manueller Nullpunkt gesetzt",
+    "REFERENZSCHALTER_FREI": "Referenzschalter beim Übernehmen nicht betätigt",
     "ENDSCHALTER": "Am Endschalter gestoppt", "SOFTWAREGRENZE": "An der Softwaregrenze gestoppt",
     "MESSWEG": "Eingestellter Messweg erreicht", "ZEITUEBERWACHUNG": "Fahrfreigabe abgelaufen",
     "PARAMETER": "Firmware hat die Fahrparameter abgelehnt",
     "ANTRIEBE_AUS": "Antriebe vor dem Verfahren einschalten",
-    "E1_AUS": "Der Treiber E1 ist ausgeschaltet",
+    "STELLER_5_AUS": "Steller 5 ist nicht freigegeben",
 }
 
 
 def reference_signature(axis: str, values: dict[str, str]) -> int:
-    keys = ("steckplatz", "referenz", "einheit", "schritte_pro_einheit", "richtung", "referenzrichtung")
+    keys = ("steckplatz", "referenz", "einheit", "schritte_pro_einheit", "richtung")
+    if not uses_manual_zero(axis, values):
+        keys += ("referenzrichtung",)
     data = "|".join((axis, *(values[key] for key in keys)))
     return (crc32(data.encode("utf-8")) & 0x7fffffff) or 1
 
@@ -44,23 +50,34 @@ def limit_steps(value: float, scale: float, *, minimum: bool) -> int:
     return ceil(steps) if minimum else floor(steps)
 
 
+def uses_manual_zero(axis: str, values: dict[str, str]) -> bool:
+    return axis == "A5" and values["steckplatz"] != EMPTY and values["referenz"] == EMPTY
+
+
 def motion_arguments(axis: str, values: dict[str, str], *, home: bool, direction: int) -> tuple[int, ...]:
     scale = limit_value(values["schritte_pro_einheit"])
     rate = limit_value(values["jog_rate"])
     distance = limit_value(values["messweg"])
-    if values["steckplatz"] == EMPTY or values["einheit"] == EMPTY or values["referenz"] == EMPTY:
-        raise ValueError("Treiberplatz, Einheit und Referenzschalter in Einstellungen zuweisen.")
+    manual_zero = uses_manual_zero(axis, values)
+    if values["steckplatz"] == EMPTY or values["einheit"] == EMPTY:
+        raise ValueError("Treiberplatz und Einheit in Einstellungen zuweisen.")
+    if values["referenz"] == EMPTY and (not manual_zero or home):
+        raise ValueError("Für die Referenzfahrt einen Referenzschalter in Einstellungen zuweisen.")
     if scale is None or rate is None or distance is None:
         raise ValueError("Schritte pro Einheit, Jograte und Messweg in Einstellungen eintragen.")
-    if values["richtung"] == EMPTY or values["referenzrichtung"] == EMPTY:
+    if values["richtung"] == EMPTY:
+        raise ValueError("Motor-DIR in Einstellungen festlegen.")
+    if not manual_zero and values["referenzrichtung"] == EMPTY:
         raise ValueError("Motor-DIR und Referenzrichtung in Einstellungen festlegen.")
     span = floor(scale * distance)
     low = limit_value(values["minimum"])
     high = limit_value(values["maximum"])
     minimum = limit_steps(low, scale, minimum=True) if low is not None and not home else -span
     maximum = limit_steps(high, scale, minimum=False) if high is not None and not home else span
-    if minimum < -span or maximum > span or minimum >= maximum:
-        raise ValueError("Die Softwaregrenzen müssen innerhalb des Messwegs liegen und mindestens einen Schritt Abstand haben.")
+    minimum = max(minimum, -span)
+    maximum = min(maximum, span)
+    if minimum >= maximum:
+        raise ValueError("Softwaregrenzen und Messweg ergeben keinen gemeinsamen Verfahrbereich.")
     return (
         SLOTS.index(values["steckplatz"]) - 1, 1 if home else 2, direction,
         int(values["richtung"] == "Invertiert"), int(rate), span, switch_code(values["referenz"]),
@@ -79,6 +96,9 @@ class Handbetrieb:
         self.link = link
         self.snapshot = snapshot
         self.held = False
+        self.reference_request: int | None = None
+        self.brake_request: int | None = None
+        self.active_motion_button: ttk.Button | None = None
         self.capture_after = 0.0
         self.drive_pending: bool | None = None
         self.drive_deadline = 0.0
@@ -101,13 +121,10 @@ class Handbetrieb:
         drives.pack(fill="x", pady=(0, 8))
         self.drive_action = tk.StringVar(master=self.window, value="Antriebe ein")
         self.drive_status = tk.StringVar(master=self.window)
-        self.include_e1 = tk.BooleanVar(master=self.window, value=False)
         self.drive_button = ttk.Button(
             drives, textvariable=self.drive_action, command=self.toggle_drives, width=15
         )
         self.drive_button.pack(side="left")
-        self.e1_checkbox = ttk.Checkbutton(drives, text="E1 mitbestromen", variable=self.include_e1)
-        self.e1_checkbox.pack(side="left", padx=(8, 0))
         ttk.Label(drives, textvariable=self.drive_status).pack(side="left", padx=(8, 0))
         jog = ttk.LabelFrame(content, text="Achse verfahren", padding=10)
         jog.pack(fill="x")
@@ -117,26 +134,46 @@ class Handbetrieb:
         ttk.Label(jog, textvariable=self.position, font=("Segoe UI", 17, "bold")).grid(
             row=0, column=1, columnspan=3, sticky="w", padx=8
         )
-        self.moves = []
-        for column, (caption, home, direction) in enumerate(
-            (("Referenzfahrt halten", True, 1), ("− halten", False, -1), ("+ halten", False, 1))
-        ):
-            button = ttk.Button(jog, text=caption)
-            button.grid(row=1, column=column, sticky="ew", padx=(0, 6), pady=6)
-            button.bind("<ButtonPress-1>", lambda event, h=home, d=direction: self.start_motion(h, d))
-            button.bind("<ButtonRelease-1>", self.stop_motion)
-            button.bind("<Leave>", self.stop_motion)
-            button.bind("<FocusOut>", self.stop_motion)
-            self.moves.append(button)
+        self.reference_button = ttk.Button(jog, text="Referenzfahrt", command=lambda: self.start_motion(True, 1))
+        self.reference_button.grid(row=1, column=0, columnspan=3, sticky="ew", padx=(0, 6), pady=6)
+        self.zero_button = ttk.Button(jog, text="Position als Nullpunkt setzen", command=self.set_manual_zero)
+        self.zero_button.grid(row=1, column=0, columnspan=3, sticky="ew", padx=(0, 6), pady=6)
         ttk.Button(jog, text="Stopp", command=self.stop_motion).grid(row=1, column=3, sticky="ew")
+
+        directions = ttk.Frame(jog)
+        directions.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(0, 4))
+        ttk.Style(self.window).configure("Jog.TButton", font=("Segoe UI", 16, "bold"), padding=(10, 8))
+        self.jog_buttons = tuple(ttk.Button(directions, text=sign, style="Jog.TButton") for sign in ("−", "+"))
+        for column, button in enumerate(self.jog_buttons):
+            directions.columnconfigure(column, weight=1, uniform="jog")
+            button.grid(row=0, column=column, sticky="ew", padx=(0, 3) if column == 0 else (3, 0))
+        for button, direction in zip(self.jog_buttons, (-1, 1)):
+            button.bind("<ButtonPress-1>", lambda _event, d=direction: self.start_motion(False, d))
+            button.bind("<ButtonRelease-1>", self.release_jog)
+            button.bind("<Leave>", self.stop_jog)
+
+        self.jog_hint = tk.StringVar(master=self.window)
+        ttk.Label(jog, textvariable=self.jog_hint, wraplength=600).grid(
+            row=3, column=0, columnspan=4, sticky="w"
+        )
         self.capture_buttons = []
         for column, (caption, field) in enumerate((("Als Software-Min. speichern", "minimum"), ("Als Software-Max. speichern", "maximum"))):
             button = ttk.Button(jog, text=caption, command=lambda name=field: self.capture(name))
-            button.grid(row=2, column=2 * column, columnspan=2, sticky="ew", padx=(0, 6), pady=4)
+            button.grid(row=4, column=2 * column, columnspan=2, sticky="ew", padx=(0, 6), pady=4)
             self.capture_buttons.append(button)
-        ttk.Label(jog, textvariable=self.bounds).grid(row=3, column=0, columnspan=4, sticky="w")
-        ttk.Label(jog, textvariable=self.status, wraplength=600).grid(row=4, column=0, columnspan=4, sticky="w", pady=(5, 0))
-        ttk.Label(jog, textvariable=self.report, wraplength=600).grid(row=5, column=0, columnspan=4, sticky="w")
+        ttk.Label(jog, textvariable=self.bounds).grid(row=5, column=0, columnspan=4, sticky="w")
+        ttk.Label(jog, textvariable=self.status, wraplength=600).grid(row=6, column=0, columnspan=4, sticky="w", pady=(5, 0))
+        ttk.Label(jog, textvariable=self.report, wraplength=600).grid(row=7, column=0, columnspan=4, sticky="w")
+
+        temperatures = ttk.LabelFrame(content, text="Motorgehäuse · Temperatur in °C", padding=10)
+        temperatures.pack(fill="x", pady=(10, 0))
+        self.temperatures = []
+        for column, axis in enumerate(AXES):
+            temperatures.columnconfigure(column, weight=1)
+            ttk.Label(temperatures, text=axis).grid(row=0, column=column)
+            value = tk.StringVar(master=self.window, value=EMPTY)
+            ttk.Label(temperatures, textvariable=value, width=9, anchor="center").grid(row=1, column=column)
+            self.temperatures.append(value)
 
         inputs = ttk.LabelFrame(content, text="Digitale Eingänge", padding=10)
         inputs.pack(fill="x", pady=10)
@@ -176,7 +213,6 @@ class Handbetrieb:
             self.stop_motion()
             self.snapshot = None
             self.link = link
-            self.include_e1.set(False)
         slot = SLOTS.index(self.profile[self.axis.get()]["steckplatz"]) - 1
         if link is not None:
             link.view(max(slot, 0))
@@ -192,41 +228,52 @@ class Handbetrieb:
     def axis_drive_ready(self) -> bool:
         state = self.snapshot
         return (
-            state is not None and state.drives_enabled is True and state.e1_enabled is not None and
-            (state.slot != SLOTS.index("E1") - 1 or state.e1_enabled) and self.drive_pending is None
+            state is not None and state.drives_enabled is True and state.safe_drive_group and
+            self.drive_pending is None and (state.slot != FIFTH_DRIVER_INDEX or state.fifth_enabled is True)
         )
 
     def show(self, snapshot: Snapshot | None):
         self.snapshot = snapshot
+        measurements = snapshot.measurements if snapshot is not None else None
+        readings = measurements.temperatures_centi if measurements is not None else (None,) * len(AXES)
+        for indicator, reading in zip(self.temperatures, readings):
+            indicator.set(EMPTY if reading is None else f"{reading / 100:.1f}".replace(".", ","))
         values = self.profile[self.axis.get()]
+        manual_zero = uses_manual_zero(self.axis.get(), values)
         self.bounds.set(f"Softwaregrenzen  {values['minimum'] or EMPTY}  bis  {values['maximum'] or EMPTY}  {values['einheit']}")
         drives_enabled = snapshot.drives_enabled if snapshot is not None else None
-        e1_enabled = snapshot.e1_enabled if snapshot is not None else None
+        safe_drive_group = snapshot is not None and snapshot.safe_drive_group
         if (
             drives_enabled is None or self.drive_pending == drives_enabled or
             monotonic() >= self.drive_deadline
         ):
             self.drive_pending = None
         can_move = (
-            self.axis_drive_ready() and self.link is not None and
+            self.axis_drive_ready() and self.link is not None and snapshot.supports_ramps and
             snapshot.slot == SLOTS.index(values["steckplatz"]) - 1
         )
+        if self.reference_request is not None and (
+            not can_move or
+            (snapshot.request_id == self.reference_request and snapshot.status != "FAEHRT")
+        ):
+            self.stop_motion()
+        if self.brake_request is not None and (
+            not can_move or (snapshot.request_id == self.brake_request and snapshot.status != "BREMST")
+        ):
+            self.stop_motion()
         self.drive_action.set("Antriebe aus" if drives_enabled else "Antriebe ein")
         self.drive_button.configure(
-            state="normal" if (e1_enabled is not None or drives_enabled is True) and
+            state="normal" if (safe_drive_group or drives_enabled is True) and
             self.link is not None and self.drive_pending is None
             else "disabled"
         )
-        self.e1_checkbox.configure(
-            state="normal" if e1_enabled is not None and drives_enabled is False and
-            self.link is not None and self.drive_pending is None else "disabled"
-        )
         if self.drive_pending is not None:
             self.drive_status.set("Schaltbefehl läuft …")
-        elif e1_enabled is None:
-            self.drive_status.set("Für getrennte E1-Freigabe aktualisierte Firmware verbinden")
+        elif not safe_drive_group:
+            self.drive_status.set("Antriebe ausschalten · ältere Firmware" if drives_enabled else
+                                  "Für die Antriebsfreigabe aktualisierte Firmware verbinden")
         elif drives_enabled:
-            self.drive_status.set("Antriebe ein · E1 ein" if e1_enabled else "Antriebe ein · E1 aus")
+            self.drive_status.set("Antriebe ein")
         else:
             self.drive_status.set("Antriebe aus · Haltemoment freigegeben")
         referenced = self.referenced()
@@ -236,13 +283,65 @@ class Handbetrieb:
         else:
             self.position.set("Keine referenzierte Position")
         self.status.set(STATUS_TEXT.get(snapshot.status, snapshot.status) if snapshot else "Mit der aktualisierten RC2_4A-Firmware verbinden.")
-        moving = snapshot is not None and snapshot.status == "FAEHRT"
-        for index, button in enumerate(self.moves):
-            enabled = can_move and (index == 0 or referenced)
-            button.configure(state="normal" if enabled else "disabled")
+        moving = snapshot is not None and snapshot.status in ("FAEHRT", "BREMST")
+        idle_for_zero = (
+            can_move and not moving and not self.held and self.reference_request is None and self.brake_request is None
+        )
+        if manual_zero:
+            self.reference_button.grid_remove()
+            self.zero_button.grid(column=0, columnspan=3)
+            self.zero_button.configure(text="Position als Nullpunkt setzen")
+            supports_manual_zero = snapshot is not None and snapshot.supports_manual_zero
+            can_zero = idle_for_zero and supports_manual_zero
+            self.zero_button.configure(state="normal" if can_zero else "disabled")
+            if snapshot is not None and not supports_manual_zero:
+                self.status.set("Für den manuellen Nullpunkt die aktualisierte Firmware aufspielen.")
+            elif can_zero and not referenced:
+                self.status.set("A5 im Stillstand am gewählten mechanischen Nullpunkt nullen.")
+        else:
+            self.reference_button.grid(columnspan=2)
+            self.reference_button.configure(
+                state="normal" if idle_for_zero else "disabled"
+            )
+            self.zero_button.grid(column=2, columnspan=1)
+            can_zero = (
+                idle_for_zero and snapshot.supports_switch_zero and
+                self.switch_is_active(snapshot, values["referenz"])
+            )
+            self.zero_button.configure(text="Referenz übernehmen", state="normal" if can_zero else "disabled")
+        can_jog = can_move and referenced and self.reference_request is None and self.brake_request is None
+        for button in self.jog_buttons:
+            button.configure(state="normal" if can_jog else "disabled")
+        if self.reference_request is not None:
+            self.jog_hint.set("Referenzfahrt läuft. Mit Stopp abbrechen.")
+        elif self.brake_request is not None:
+            self.jog_hint.set("Achse bremst. Stopp unterbricht die Schrittausgabe sofort.")
+        elif can_jog:
+            self.jog_hint.set(f"{self.axis.get()} mit − oder + verfahren. Taste gedrückt halten.")
+        elif snapshot is None:
+            self.jog_hint.set("Für den Handbetrieb zuerst den Controller verbinden.")
+        elif not snapshot.supports_ramps:
+            self.jog_hint.set("Für den Handbetrieb mit Rampen die aktualisierte Firmware aufspielen.")
+        elif values["steckplatz"] == EMPTY:
+            self.jog_hint.set("In Einstellungen einen Treiberplatz für die gewählte Achse zuweisen.")
+        elif values["steckplatz"] == "E1" and snapshot.fifth_enabled is None:
+            self.jog_hint.set("Für Steller 5 die aktualisierte Firmware aufspielen.")
+        elif drives_enabled is False:
+            self.jog_hint.set("Für − und + zuerst Antriebe ein wählen.")
+        elif values["steckplatz"] == "E1" and snapshot.fifth_enabled is False:
+            self.jog_hint.set("Steller 5 ist aus. Nach der Zuweisung die Antriebe neu freigeben.")
+        elif can_move:
+            if manual_zero:
+                self.jog_hint.set("Für − und + zuerst den Nullpunkt setzen.")
+            elif can_zero:
+                self.jog_hint.set("Referenzschalter betätigt. Für − und + auf Referenz übernehmen klicken.")
+            else:
+                self.jog_hint.set("Für − und + zuerst die Referenzfahrt durchführen.")
+        else:
+            self.jog_hint.set("Die Fahrfreigabe der gewählten Achse steht aus.")
         for button in self.capture_buttons:
             button.configure(
-                state="normal" if can_move and referenced and not moving and not self.held and monotonic() >= self.capture_after
+                state="normal" if can_jog and not moving and not self.held and monotonic() >= self.capture_after
                 else "disabled"
             )
         for indicators, bits, names in (
@@ -254,8 +353,44 @@ class Handbetrieb:
         for button in self.output_buttons:
             button.configure(state="normal" if snapshot is not None and self.link is not None else "disabled")
 
+    @staticmethod
+    def switch_is_active(state: Snapshot, mapping: str) -> bool:
+        sensor = switch_code(mapping)
+        return bool(sensor and state.inputs[abs(sensor) - 1] == ("1" if sensor > 0 else "0"))
+
+    def set_manual_zero(self):
+        axis = self.axis.get()
+        values = self.profile[axis]
+        state = self.snapshot
+        if (
+            state is None or self.link is None or self.held or self.reference_request is not None or
+            self.brake_request is not None or state.status in ("FAEHRT", "BREMST") or
+            not self.axis_drive_ready() or state.slot != SLOTS.index(values["steckplatz"]) - 1
+        ):
+            return
+        manual_zero = uses_manual_zero(axis, values)
+        if manual_zero and not state.supports_manual_zero:
+            return
+        if not manual_zero and (
+            not state.supports_switch_zero or not self.switch_is_active(state, values["referenz"])
+        ):
+            return
+        try:
+            motion_arguments(axis, values, home=False, direction=1)
+        except (ValueError, OverflowError) as error:
+            self.report.set(str(error))
+            return
+        self.report.set("")
+        self.link.set_zero(state.slot, reference_signature(axis, values), switch_code(values["referenz"]))
+
     def start_motion(self, home: bool, direction: int):
-        if self.link is None or self.snapshot is None or self.held or (not home and not self.referenced()):
+        if (
+            self.link is None or self.snapshot is None or self.held or self.reference_request is not None or
+            self.brake_request is not None or not self.snapshot.supports_ramps or
+            (not home and not self.referenced())
+        ):
+            return "break"
+        if self.snapshot.status in ("FAEHRT", "BREMST"):
             return "break"
         if not self.axis_drive_ready():
             return "break"
@@ -264,24 +399,57 @@ class Handbetrieb:
             return "break"
         try:
             arguments = motion_arguments(axis, self.profile[axis], home=home, direction=direction)
+            rise, fall = (ramp_time(self.profile[axis][field]) for field in RAMP_FIELDS)
         except (ValueError, OverflowError) as error:
             self.report.set(str(error))
             return "break"
         self.report.set("")
-        self.held = True
-        self.link.start(arguments)
+        request_id = self.link.start(arguments, (rise, fall))
+        if home:
+            self.reference_request = request_id
+            self.show(self.snapshot)
+        else:
+            self.held = True
+            self.active_motion_button = self.jog_buttons[int(direction > 0)]
+            self.active_motion_button.state(["pressed"])
         self.renew_motion()
         return "break"
 
     def renew_motion(self):
-        if self.held and self.link is not None:
-            self.link.renew()
+        self.lease_timer = None
+        if not self.held and self.reference_request is None and self.brake_request is None:
+            return
+        if self.link is not None and self.link.renew():
             self.lease_timer = self.window.after(60, self.renew_motion)
+        else:
+            self.stop_motion()
+            self.report.set("Fahrfreigabe abgelaufen.")
+
+    def stop_jog(self, _event=None):
+        if self.held:
+            return self.stop_motion()
+
+    def release_jog(self, _event=None):
+        if not self.held or self.link is None:
+            return "break"
+        self.brake_request = self.link.brake()
+        if self.brake_request is None:
+            return self.stop_motion()
+        self.held = False
+        self.active_motion_button.state(["!pressed"])
+        self.active_motion_button = None
+        self.show(self.snapshot)
+        return "break"
 
     def stop_motion(self, _event=None):
-        if self.held:
+        if self.held or self.reference_request is not None or self.brake_request is not None:
             self.capture_after = monotonic() + .35
         self.held = False
+        self.reference_request = None
+        self.brake_request = None
+        if self.active_motion_button is not None:
+            self.active_motion_button.state(["!pressed"])
+            self.active_motion_button = None
         if self.lease_timer is not None:
             self.window.after_cancel(self.lease_timer)
             self.lease_timer = None
@@ -290,7 +458,11 @@ class Handbetrieb:
         return "break"
 
     def capture(self, field: str):
-        if not self.referenced() or self.held or self.snapshot.status == "FAEHRT" or monotonic() < self.capture_after:
+        if (
+            not self.referenced() or self.held or self.reference_request is not None or
+            self.brake_request is not None or self.snapshot.status in ("FAEHRT", "BREMST") or
+            monotonic() < self.capture_after
+        ):
             return
         if not self.axis_drive_ready():
             return
@@ -316,10 +488,13 @@ class Handbetrieb:
         if self.link is None or self.snapshot is None or self.drive_pending is not None:
             return
         enabled = self.snapshot.drives_enabled
-        if enabled is None or (enabled is False and self.snapshot.e1_enabled is None):
+        if enabled is None or (enabled is False and not self.snapshot.safe_drive_group):
             return
         self.stop_motion()
         self.drive_pending = not enabled
         self.drive_deadline = monotonic() + 1.0
-        self.link.switch_drives(self.drive_pending, include_e1=self.include_e1.get())
+        include_fifth = self.snapshot.fifth_enabled is not None and any(
+            values["steckplatz"] == "E1" for values in self.profile.values()
+        )
+        self.link.switch_drives(self.drive_pending, include_fifth=include_fifth)
         self.show(self.snapshot)
