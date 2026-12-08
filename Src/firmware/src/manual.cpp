@@ -15,6 +15,7 @@ constexpr uint8_t Outputs[] = {8, 9, 10};
 constexpr uint8_t FanOutput = 1;  // DO 2 / D9
 constexpr long TravelLimit = 1000000L;
 constexpr long MaxJogRate = 10000;
+constexpr long MaxProductionRate = 80000;
 constexpr long MaxRampMs = 5000;
 constexpr unsigned long LeaseMs = 250;
 constexpr uint8_t AxisCount = sizeof(Drivers) / sizeof(Drivers[0]);
@@ -43,7 +44,8 @@ struct Motion {
     uint8_t homePhase = 0;
     int8_t blockedSwitch = 0;
     bool braking = false;
-    uint16_t targetRate = 0, fineRate = 0, riseMs = 0, fallMs = 0;
+    uint32_t targetRate = 0, fineRate = 0;
+    uint16_t riseMs = 0, fallMs = 0;
     float rate = 0;
     const __FlashStringHelper* status = nullptr;
     bool pending = false;
@@ -318,13 +320,14 @@ void startHomeAll(const long* args, bool positioning = false) {
 
     bool used[AxisCount] = {};
     const uint8_t fields = positioning ? 15 : 12;
+    const long maxRate = positioning ? MaxProductionRate : MaxJogRate;
     for (uint8_t index = 0; index < 4; ++index) {
         const long* axis = args + 1 + index * fields;
         const long slot = axis[0], invert = axis[1], rate = axis[2], fineRate = axis[3];
         const long span = axis[4], ref = axis[5], minSwitch = axis[6], maxSwitch = axis[7];
         const long signature = axis[8], seek = axis[9], riseMs = axis[10], fallMs = axis[11];
         if (slot < 0 || slot >= AxisCount || used[slot] || invert < 0 || invert > 1 ||
-            rate < 1 || rate > MaxJogRate || fineRate < 1 || fineRate > rate ||
+            rate < 1 || rate > maxRate || fineRate < 1 || fineRate > rate ||
             span < 1 || span > TravelLimit || ref < -9 || ref > 9 || ref == 0 ||
             minSwitch < -9 || minSwitch > 9 || maxSwitch < -9 || maxSwitch > 9 ||
             signature <= 0 || (seek != -1 && seek != 1) ||

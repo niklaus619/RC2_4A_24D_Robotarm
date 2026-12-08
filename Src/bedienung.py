@@ -12,7 +12,7 @@ from tkinter.scrolledtext import ScrolledText
 from achs_ib import AchsInbetriebnahme
 from achsprofil import load_profile, profile_path
 from home_all import JOB_ACTIVE, home_all_arguments, required_fifth, teach_references
-from inform_job import InformJob, append_cube_waypoint, load_job
+from inform_job import InformJob, JobOutput, append_cube_waypoint, insert_job_output, load_job
 from manuell import Handbetrieb, job_fault_text
 from manuell_link import ManualLink, Snapshot
 from teach_betrieb import TeachBetrieb
@@ -46,7 +46,8 @@ class Bedienung:
         self.active_job_id: int | None = None
         self.job_name = ""
         self.job_profile = {}
-        self.job_targets: deque[tuple[int, ...]] = deque()
+        self.job_steps: deque[tuple[int, ...] | JobOutput] = deque()
+        self.job_pending_output: JobOutput | None = None
         self.job_stopping = False
         self.job_lease_timer = None
         self.input_bits = ""
@@ -286,7 +287,8 @@ class Bedienung:
             self.set_job_status("Verbindung beendet. Fahrfreigabe wird gestoppt.")
             self.active_job_id = None
         self.cancel_job_lease()
-        self.job_targets.clear()
+        self.job_steps.clear()
+        self.job_pending_output = None
         self.job_stopping = False
         self.manual_link = None
         self.snapshot = None
@@ -319,8 +321,8 @@ class Bedienung:
         self.job_path.set(str(job.path))
         self.current_job = job
         self.job_execution_status.set(
-            f"{len(job.waypoints)} Teach-Punkte gespeichert." if job.waypoints else
-            "Cube1 geladen. Teach-Punkte im Teach-Betrieb aufnehmen." if job.home_all else
+            f"{len(job.steps)} Teach-Punkte gespeichert." if job.steps else
+            f"{job.name} geladen. Teach-Punkte im Teach-Betrieb aufnehmen." if job.home_all else
             "Nur Vorschau: keine ausführbare RC2-Anweisung erkannt."
         )
         self.preview.configure(state="normal")
@@ -337,10 +339,10 @@ class Bedienung:
         for button in (self.manual_button, self.settings_button, self.load_job_button, self.teach_button):
             button.configure(state="normal" if idle else "disabled")
         ready = self.job_ready()
-        cube = self.current_job is not None and self.current_job.home_all
+        job_loaded = self.current_job is not None and self.current_job.home_all
         if self.manual_dialog is not None:
             self.manual_dialog.set_home_running(not idle and self.job_name == "Home All")
-        self.run_job_button.configure(state="normal" if ready and cube and self.current_job.waypoints else "disabled")
+        self.run_job_button.configure(state="normal" if ready and job_loaded and self.current_job.steps else "disabled")
         self.stop_job_button.configure(state="disabled" if idle or self.job_stopping else "normal")
 
     def job_ready(self, manual: Handbetrieb | None = None):
@@ -355,11 +357,12 @@ class Bedienung:
             state.pose is not None and state.job_status not in JOB_ACTIVE and monotonic() - self.snapshot_at < .4
         )
 
-    def save_teach_point(self, job, profile, pose):
+    def save_teach_point(self, job, profile, point, *, after=None):
         if self.teach_dialog is None or job is not self.current_job or job is None or not job.home_all:
             return
         try:
-            saved = append_cube_waypoint(job, pose, teach_references(profile))
+            saved = (insert_job_output(job, point, after=after) if isinstance(point, JobOutput)
+                     else append_cube_waypoint(job, point, teach_references(profile)))
         except (OSError, ValueError) as error:
             messagebox.showerror("Teach-Punkt konnte nicht gespeichert werden", str(error),
                                  parent=self.teach_dialog.window)
@@ -385,7 +388,7 @@ class Bedienung:
             self.start_job("Home All", manual=manual)
 
     def execute_job(self):
-        if self.current_job is not None and self.current_job.waypoints:
+        if self.current_job is not None and self.current_job.steps:
             self.start_job(self.current_job.name, self.current_job)
 
     def start_job(self, name: str, job: InformJob | None = None, *, manual: Handbetrieb | None = None):
@@ -397,18 +400,22 @@ class Bedienung:
         try:
             profile = load_profile(profile_path())
             arguments = home_all_arguments(profile)
-            targets = deque()
+            steps = deque()
             if job is not None:
-                if job.references != teach_references(profile):
+                if job.references and job.references != teach_references(profile):
                     raise ValueError("Die Teach-Punkte gehören zu einem anderen Achsprofil.")
-                targets.extend(home_all_arguments(profile, pose) for pose in job.waypoints)
+                steps.extend(
+                    step if isinstance(step, JobOutput)
+                    else home_all_arguments(profile, step.steps, production_percent=step.speed_percent)
+                    for step in job.steps
+                )
         except (OSError, ValueError, OverflowError) as error:
             messagebox.showerror(f"{name} kann nicht ausgeführt werden", str(error), parent=parent)
             return
         if required_fifth(arguments) and not self.snapshot.fifth_enabled:
             status.set("Steller 5 im Handbetrieb freigeben.")
             return
-        followup = f" Anschliessend werden {len(targets)} Teach-Punkte angefahren." if targets else ""
+        followup = f" Anschliessend werden {len(steps)} Teach-Punkte ausgeführt." if steps else ""
         confirmed = messagebox.askyesno(
             f"{name} starten",
             "A4 referenziert zuerst, danach A1–A3 gleichzeitig. Jede Achse tastet ihren Schalter zweimal an."
@@ -424,7 +431,8 @@ class Bedienung:
         except RuntimeError as error:
             status.set(str(error))
             return
-        self.job_targets = targets
+        self.job_steps = steps
+        self.job_pending_output = None
         self.job_name = name
         self.job_profile = profile
         self.job_stopping = False
@@ -452,12 +460,24 @@ class Bedienung:
         self.cancel_job_lease()
         self.manual_link.stop()
         self.job_stopping = True
-        self.job_targets.clear()
+        self.job_steps.clear()
         self.set_job_status("Stopp angefordert …")
         self.update_job_controls()
 
     def handle_job_snapshot(self, snapshot: Snapshot):
         if self.active_job_id is None:
+            return
+        if self.job_pending_output is not None:
+            if self.job_stopping:
+                if snapshot.request_id is None and snapshot.pose is not None:
+                    self.finish_job(f"{self.job_name} gestoppt.")
+            elif snapshot.request_id == self.active_job_id:
+                output = self.job_pending_output
+                if snapshot.outputs[output.channel] == str(int(output.enabled)):
+                    self.job_pending_output = None
+                    self.advance_job(snapshot)
+                else:
+                    self.finish_job(f"{self.job_name} abgebrochen. {output.label} wurde nicht bestätigt.")
             return
         if snapshot.job_id != self.active_job_id:
             if snapshot.request_id == self.active_job_id:
@@ -474,19 +494,31 @@ class Bedienung:
             return
         if self.job_stopping or phase == "STOP":
             self.finish_job(f"{self.job_name} gestoppt.")
-        elif phase == "DONE" and self.job_targets:
-            try:
-                self.active_job_id = self.manual_link.start_job(self.job_targets.popleft(), positioning=True)
-            except RuntimeError as error:
-                self.finish_job(f"{self.job_name} abgebrochen. {error}")
         elif phase == "DONE":
-            if self.job_name == "Home All":
-                self.finish_job("Home All abgeschlossen · Referenzpositionen A1–A4 übernommen.")
-            else:
-                self.finish_job(f"{self.job_name} abgeschlossen.")
+            self.advance_job(snapshot)
         else:
             description = job_fault_text(phase, self.job_profile).rstrip(".")
             self.finish_job(f"{self.job_name} abgebrochen. {description}.")
+
+    def advance_job(self, snapshot: Snapshot):
+        if not self.job_steps:
+            message = ("Home All abgeschlossen · Referenzpositionen A1–A4 übernommen." if self.job_name == "Home All"
+                       else f"{self.job_name} abgeschlossen.")
+            self.finish_job(message)
+            return
+        if snapshot.pose is None or snapshot.drives_enabled is not True:
+            self.finish_job(f"{self.job_name} abgebrochen. Stillstand oder Antriebsfreigabe fehlen.")
+            return
+        step = self.job_steps.popleft()
+        try:
+            if isinstance(step, JobOutput):
+                self.active_job_id = self.manual_link.start_job_output(step.channel, step.enabled)
+                self.job_pending_output = step
+                self.set_job_status(f"{self.job_name} · {step.label}.")
+            else:
+                self.active_job_id = self.manual_link.start_job(step, positioning=True)
+        except RuntimeError as error:
+            self.finish_job(f"{self.job_name} abgebrochen. {error}")
 
     def finish_job(self, status: str):
         self.set_job_status(status)
@@ -494,7 +526,8 @@ class Bedienung:
         if self.manual_link is not None:
             self.manual_link.stop()
         self.active_job_id = None
-        self.job_targets.clear()
+        self.job_steps.clear()
+        self.job_pending_output = None
         self.job_stopping = False
         self.update_job_controls()
 

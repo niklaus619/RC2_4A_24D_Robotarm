@@ -11,7 +11,8 @@ AXES = ("A1", "A2", "A3", "A4", "A5")
 ENDSTOPS = ("referenz", "min_schalter", "max_schalter")
 ENDSTOP_LABELS = ("Referenzschalter", "Min-Schalter", "Max-Schalter")
 LIMIT_FIELDS = (*ENDSTOPS, "einheit", "minimum", "maximum")
-DRIVE_FIELDS = ("steckplatz", "schritte_pro_einheit", "jog_rate", "messweg", "richtung", "referenzrichtung")
+DRIVE_FIELDS = ("steckplatz", "schritte_pro_einheit", "jog_rate", "production_rate", "messweg",
+                "richtung", "referenzrichtung")
 RAMP_FIELDS = ("anfahrzeit_ms", "bremszeit_ms")
 FIELDS = (*LIMIT_FIELDS, *DRIVE_FIELDS, *RAMP_FIELDS)
 EMPTY = "—"
@@ -24,6 +25,7 @@ SLOT_IDS = {label: slot for slot, label in SLOT_LABELS.items()}
 DIRECTIONS = (EMPTY, "Normal", "Invertiert")
 SEEK_DIRECTIONS = (EMPTY, "−", "+")
 MAX_JOG_RATE = 10000
+MAX_PRODUCTION_RATE = 80000
 MAX_RAMP_MS = 5000
 
 
@@ -33,7 +35,7 @@ def profile_path() -> Path:
 
 def blank_profile() -> dict[str, dict[str, str]]:
     defaults = dict.fromkeys(FIELDS, EMPTY) | {
-        "minimum": "", "maximum": "", "schritte_pro_einheit": "", "jog_rate": "", "messweg": "",
+        "minimum": "", "maximum": "", "schritte_pro_einheit": "", "jog_rate": "", "production_rate": "", "messweg": "",
         "anfahrzeit_ms": "250", "bremszeit_ms": "250",
     }
     return {axis: defaults.copy() for axis in AXES}
@@ -73,15 +75,23 @@ def validate_profile(profile: dict[str, dict[str, str]]) -> None:
                 raise ValueError(f"{axis}: Der Treiberplatz {SLOT_LABELS[slot]} ist bereits zugewiesen.")
             slots.add(slot)
         try:
-            scale, rate, span = (limit_value(values[field]) for field in DRIVE_FIELDS[1:4])
+            scale = limit_value(values["schritte_pro_einheit"])
+            span = limit_value(values["messweg"])
             if (scale is not None and scale <= 0) or (span is not None and span <= 0):
-                raise ValueError
-            if rate is not None and (not rate.is_integer() or not 1 <= rate <= MAX_JOG_RATE):
                 raise ValueError
             if scale is not None and span is not None and not 1 <= scale * span <= 1000000:
                 raise ValueError
         except ValueError:
-            raise ValueError(f"{axis}: Schritte/Einheit und Messweg müssen positiv sein. Die Jograte muss zwischen 1 und {MAX_JOG_RATE} Schritten/s liegen. Der Messweg muss 1 bis 1 000 000 Schritte umfassen.") from None
+            raise ValueError(f"{axis}: Schritte/Einheit und Messweg müssen positiv sein. Der Messweg muss 1 bis 1 000 000 Schritte umfassen.") from None
+        for field, label, maximum in (("jog_rate", "Jograte", MAX_JOG_RATE),
+                                      ("production_rate", "Produktionsgeschwindigkeit", MAX_PRODUCTION_RATE)):
+            try:
+                rate = limit_value(values[field])
+                if rate is not None and (not rate.is_integer() or not 1 <= rate <= maximum):
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"{axis}: {label} muss zwischen 1 und {maximum:,} Schritten/s liegen."
+                                 .replace(",", ".")) from None
         for field in ENDSTOPS:
             mapping = values[field]
             if mapping not in MAPPINGS:
@@ -127,6 +137,9 @@ def load_profile(path: Path) -> dict[str, dict[str, str]]:
     ):
         raise ValueError("Das Achsprofil hat ein unbekanntes Dateiformat.")
     merged = {axis: defaults | profile[axis] for axis, defaults in blank_profile().items()}
+    for axis in AXES:
+        if "production_rate" not in profile[axis]:
+            merged[axis]["production_rate"] = merged[axis]["jog_rate"]
     validate_profile(merged)
     return merged
 

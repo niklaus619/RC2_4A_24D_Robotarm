@@ -1,15 +1,17 @@
 import os
+import json
 import sys
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from achsprofil import load_profile, profile_path
+from achsprofil import load_profile, profile_path, validate_profile
 from home_all import HOME_AXES, home_all_arguments, teach_references
-from inform_job import append_cube_waypoint, load_job
+from inform_job import JobMove, JobOutput, append_cube_waypoint, insert_job_output, load_job
 from manuell import job_fault_text, motion_arguments
 from manuell_link import ManualLink, parse_snapshot
 
@@ -62,6 +64,43 @@ class HomeAllTests(unittest.TestCase):
                 profile = load_profile(profile_path())
 
         self.assertEqual(profile["A3"]["steckplatz"], "E1")
+
+    def test_legacy_profile_uses_previous_jog_rate_for_production(self):
+        source = load_profile(profile_path())
+        for values in source.values():
+            del values["production_rate"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "achsen.json"
+            path.write_text(json.dumps(source), encoding="utf-8")
+            loaded = load_profile(path)
+            self.assertTrue(all(values["production_rate"] == values["jog_rate"] for values in loaded.values()))
+
+    def test_job_rates_use_production_percent_and_home_uses_jog_rate(self):
+        profile = load_profile(profile_path())
+        for axis in HOME_AXES:
+            profile[axis].update(jog_rate="400", production_rate="1600")
+        home = home_all_arguments(profile)
+        teach = home_all_arguments(profile, (0, 0, 0, 0))
+        full = home_all_arguments(profile, (0, 0, 0, 0), production_percent=Decimal(100))
+        scaled = home_all_arguments(profile, (0, 0, 0, 0), production_percent=Decimal("12.5"))
+        self.assertEqual(home[2::12], (400,) * 4)
+        self.assertEqual(teach[2::15], (400,) * 4)
+        self.assertEqual(full[2::15], (1600,) * 4)
+        self.assertEqual(scaled[2::15], (200,) * 4)
+
+    def test_production_rate_has_separate_limit_above_16_bits(self):
+        profile = load_profile(profile_path())
+        profile["A1"].update(jog_rate="10000", production_rate="80000")
+        validate_profile(profile)
+        target = home_all_arguments(profile, (0, 0, 0, 0), production_percent=Decimal(100))
+        self.assertEqual(target[15 * HOME_AXES.index("A1") + 2], 80000)
+        for field, value in (("jog_rate", "10001"), ("production_rate", "80001")):
+            with self.subTest(field=field):
+                previous = profile["A1"][field]
+                profile["A1"][field] = value
+                with self.assertRaises(ValueError):
+                    validate_profile(profile)
+                profile["A1"][field] = previous
 
     def test_job_status_snapshot_during_motion(self):
         snapshot = parse_snapshot(
@@ -117,10 +156,29 @@ class HomeAllTests(unittest.TestCase):
             job = append_cube_waypoint(load_job(path), (1, 2, 3, 4), references)
             job = append_cube_waypoint(job, (5, 6, 7, 8), references)
             self.assertTrue(job.home_all)
-            self.assertEqual(job.waypoints, ((1, 2, 3, 4), (5, 6, 7, 8)))
+            self.assertEqual(job.waypoints, (JobMove((1, 2, 3, 4), Decimal(100)),
+                                             JobMove((5, 6, 7, 8), Decimal(100))))
             self.assertEqual(job.references, references)
             path.write_text(job.text.replace("RC2_MOVEJ C00001", "RC2_MOVEJ C99999"), encoding="utf-8")
             self.assertFalse(load_job(path).home_all)
+
+    def test_speed_in_rc2_job_with_different_job_name_survives_teaching(self):
+        source = "/JOB\n//NAME Prog1\n//POS\n///NPOS 0,0,0,0,0,0\n//INST\nNOP\nRC2_HOME ALL\nEND\n"
+        references = teach_references(load_profile(profile_path()))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Prog1.JBI"
+            path.write_text(source, encoding="utf-8")
+            job = append_cube_waypoint(load_job(path), (1, 2, 3, 4), references)
+            edited = job.text.replace("RC2_MOVEJ C00000", "RC2_MOVEJ C00000 VJ=12,5")
+            path.write_text(edited, encoding="utf-8")
+            saved = append_cube_waypoint(load_job(path), (5, 6, 7, 8), references)
+            self.assertEqual(tuple(move.speed_percent for move in saved.waypoints),
+                             (Decimal("12.5"), Decimal(100)))
+            for invalid in ("0", "-25", "125", "NaN"):
+                with self.subTest(invalid=invalid):
+                    path.write_text(edited.replace("12,5", invalid), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "VJ"):
+                        load_job(path)
 
     def test_job_waits_for_drive_toggle_to_finish(self):
         link = ManualLink()
@@ -128,6 +186,34 @@ class HomeAllTests(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             link.start_job(tuple(range(48)))
+
+    def test_output_steps_are_inserted_and_loaded_in_job_order(self):
+        source = "/JOB\n//NAME Prog1\n//POS\n///NPOS 0,0,0,0,0,0\n//INST\nNOP\nRC2_HOME ALL\nEND\n"
+        references = teach_references(load_profile(profile_path()))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Prog1.JBI"
+            path.write_text(source, encoding="utf-8")
+            job = append_cube_waypoint(load_job(path), (1, 2, 3, 4), references)
+            job = append_cube_waypoint(job, (5, 6, 7, 8), references)
+            job = insert_job_output(job, JobOutput(0, True), after=0)
+            job = insert_job_output(job, JobOutput(0, False))
+            self.assertEqual(job.steps, (
+                JobMove((1, 2, 3, 4), Decimal(100)), JobOutput(0, True),
+                JobMove((5, 6, 7, 8), Decimal(100)), JobOutput(0, False),
+            ))
+            self.assertEqual(job.positions, 2)
+            self.assertIn("RC2_DOUT DO1 ON", job.text)
+            path.write_text(job.text.replace("RC2_DOUT DO1 ON", "RC2_DOUT DO2 ON"), encoding="utf-8")
+            self.assertFalse(load_job(path).home_all)
+
+    def test_job_output_is_tagged_sent_once_and_can_be_cancelled(self):
+        link = ManualLink()
+        request = link.start_job_output(2, True)
+        self.assertEqual(link.take(), (0, b"RC2_STOP\nRC2_DO 2 1\n", request))
+        self.assertEqual(link.take(), (0, b"RC2_STOP\n", request))
+        link.start_job_output(0, True)
+        link.stop()
+        self.assertEqual(link.take(), (0, b"RC2_STOP\n", None))
 
 
 if __name__ == "__main__":

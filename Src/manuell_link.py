@@ -142,6 +142,19 @@ class ManualLink:
             self.refreshed_at = monotonic()
             return command_id
 
+    def start_job_output(self, channel: int, enabled: bool) -> int:
+        with self.lock:
+            if self.drives_requested is not None:
+                raise RuntimeError("Antriebsfreigabe wird noch umgeschaltet.")
+            self.motion = None
+            self.zero_requested = None
+            command_id = randbelow(2**31 - 1) + 1
+            stop = b"RC2_STOP\n"
+            self.job_start = stop + f"RC2_DO {channel} {int(enabled)}\n".encode("ascii")
+            self.job = (command_id, stop)
+            self.refreshed_at = monotonic()
+            return command_id
+
     def brake(self) -> int | None:
         with self.lock:
             now = monotonic()

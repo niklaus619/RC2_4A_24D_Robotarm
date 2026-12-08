@@ -1,0 +1,8 @@
+/JOB
+//NAME Prog1
+//POS
+///NPOS 0,0,0,0,0,0
+//INST
+NOP
+RC2_HOME ALL
+END

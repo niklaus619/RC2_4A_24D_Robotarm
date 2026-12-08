@@ -9,7 +9,7 @@ python -m pip install -r Src/requirements.txt
 python "Src/Home All.py"
 ```
 
-Die Oberfläche verwendet Tkinter aus der Python-Installation. **INFORM-Datei laden** funktioniert auch offline. Die Vorschau prüft die Grundstruktur und zeigt Jobname, Positionsdatensätze und Anweisungen. Cube1 unterstützt `RC2_HOME ALL` und die mit **Teach-Punkt speichern** erstellten `RC2_MOVEJ`-Anweisungen.
+Die Oberfläche verwendet Tkinter aus der Python-Installation. **INFORM-Datei laden** funktioniert auch offline. Die Vorschau prüft die Grundstruktur und zeigt Jobname, Positionsdatensätze und Anweisungen. RC2-Jobs wie Cube1 unterstützen `RC2_HOME ALL` und die mit **Teach-Punkt speichern** erstellten `RC2_MOVEJ`-Anweisungen.
 
 ## USB-Verbindung zum Mega 2560
 
@@ -68,7 +68,28 @@ Die Firmware beschleunigt beim Joggen und bei der Referenzfahrt. Sie bremst beim
 3. **Teach-Betrieb** öffnen und [Jobs/Cube1.JBI](../Jobs/Cube1.JBI) laden. In **Achsen** zum gewünschten Punkt joggen, anhalten und **Teach-Punkt speichern** drücken. Das Fenster zeigt die gespeicherten Punkte an. Die Datei enthält die Positionen von A1 bis A4 in Motorschritten.
 4. Den Teach-Betrieb schliessen und **RC2-Job ausführen** drücken. Cube1 startet erneut Home All und fährt anschliessend die gespeicherten Punkte in der Reihenfolge des Teachens an. Die Firmware prüft Referenzen, Endschalter und Softwaregrenzen. **Job stoppen** bricht den gesamten Ablauf ab, auch wenn nur A4 verfahren wird.
 
-Im Teach-Betrieb schalten **Ventil** (DO 1 / D8) und **Pumpe** (DO 3 / D10) ihre Ausgänge einzeln um. Die Knöpfe zeigen den Zustand, den der Controller zurückmeldet.
+Im Teach-Betrieb **Ventil** (DO 1 / D8) oder **Pumpe** (DO 3 / D10) und **Ein** oder **Aus** auswählen. **Schaltpunkt hinzufügen** speichert die Aktion nach der markierten Zeile. Ohne Auswahl wird sie ans Ende angehängt. Beim Teach-Vorgang bleibt der Ausgang in seinem aktuellen Zustand. Die Schaltpunkte werden beim Ausführen des Jobs in der Reihenfolge der Liste ausgelöst.
+
+```text
+RC2_MOVEJ C00000
+RC2_DOUT DO1 ON
+RC2_MOVEJ C00001
+RC2_DOUT DO1 OFF
+```
+
+### Geschwindigkeit im JBI-Job
+
+Unter **Einstellungen → Antrieb und Inbetriebnahme** stehen zwei Werte pro Achse in Schritten pro Sekunde. Die **Jograte** gilt im Handbetrieb und bei der Referenzfahrt, auch beim Start eines Jobs. Die Feinanfahrt am Referenzschalter verwendet weiterhin ein Fünftel der Jograte. Die **Produktionsgeschwindigkeit** gilt für die Fahrten zu den Teach-Punkten im JBI-Job.
+
+Die Jograte ist auf 10 000 Schritte/s begrenzt. Für die Produktionsgeschwindigkeit kannst du mit der aktualisierten Mega-Firmware bis zu 80 000 Schritte/s als Zielrate einstellen. Die tatsächlich ausgegebene Schrittfrequenz hängt von der verfügbaren Rechenzeit ab, insbesondere bei mehreren gleichzeitig fahrenden Achsen.
+
+```text
+RC2_HOME ALL
+RC2_MOVEJ C00000 VJ=25
+RC2_MOVEJ C00001 VJ=75
+```
+
+`VJ` gibt den Anteil an der Produktionsgeschwindigkeit jeder Achse an. Zulässig sind 0,01 bis 100 Prozent mit bis zu zwei Nachkommastellen. Bei 4 000 Schritten/s Produktionsgeschwindigkeit bedeutet `VJ=25` eine Zielrate von 1 000 Schritten/s. Eine Zeile ohne `VJ` verwendet 100 Prozent. Nach dem Editieren die JBI-Datei erneut laden.
 
 **Global** verfährt den Werkzeugpunkt entlang der feststehenden Weltachsen. **TCP** verwendet die Ausrichtung des Werkzeugs beim Klick. Beide Modi verfahren XYZ in Schritten von 0,1 bis 1 mm. A4 hält dabei ihren Gelenkwinkel. Die Ausrichtung des Werkzeugs kann sich durch die Bewegung von A1–A3 ändern.
 

@@ -6,11 +6,9 @@ from tkinter import ttk
 
 from achsprofil import SLOTS, limit_value
 from home_all import JOB_ACTIVE, TEACH_AXES, teach_pose
+from inform_job import JobOutput, OUTPUT_LABELS
 from kinematik import jog_arguments, load_geometry
 from manuell import Handbetrieb, job_fault_text
-
-
-TOOL_OUTPUTS = ((0, "Ventil"), (2, "Pumpe"))
 
 
 class TeachBetrieb(Handbetrieb):
@@ -33,12 +31,6 @@ class TeachBetrieb(Handbetrieb):
         for name in ("Achsen", "Global", "TCP"):
             ttk.Radiobutton(modes, text=name, value=name, variable=self.mode,
                             command=self.change_mode).pack(side="left", padx=(0, 12))
-        self.tool_buttons = {}
-        for channel, label in reversed(TOOL_OUTPUTS):
-            button = ttk.Button(modes, width=13, text=f"{label} · —",
-                                command=lambda output=channel: self.toggle_tool_output(output))
-            button.pack(side="right", padx=(6, 0))
-            self.tool_buttons[channel] = button
         for button in self.capture_buttons:
             button.grid_remove()
 
@@ -72,11 +64,26 @@ class TeachBetrieb(Handbetrieb):
         ttk.Button(actions, text="INFORM-Datei laden …", command=self.choose_job).pack(side="left")
         self.record_button = ttk.Button(actions, text="Teach-Punkt speichern", command=self.record)
         self.record_button.pack(side="right")
+        outputs = ttk.Frame(points)
+        outputs.pack(fill="x", pady=(0, 6))
+        self.output_choice = ttk.Combobox(outputs, values=list(OUTPUT_LABELS.values()), width=9, state="readonly")
+        self.output_choice.current(0)
+        self.output_choice.pack(side="left")
+        self.output_action = ttk.Combobox(outputs, values=("Ein", "Aus"), width=5, state="readonly")
+        self.output_action.current(0)
+        self.output_action.pack(side="left", padx=6)
+        self.record_output_button = ttk.Button(outputs, text="Schaltpunkt hinzufügen", command=self.record_output)
+        self.record_output_button.pack(side="left")
+        ttk.Label(points, text="Schaltpunkt nach der markierten Zeile einfügen oder ans Ende anhängen.",
+                  wraplength=480).pack(anchor="w", pady=(0, 6))
         listing = ttk.Frame(points)
         listing.pack(fill="both", expand=True)
-        self.table = ttk.Treeview(listing, columns=TEACH_AXES, show="tree headings", height=4)
+        self.table = ttk.Treeview(listing, columns=("aktion", *TEACH_AXES), show="tree headings", height=4,
+                                  selectmode="browse")
         self.table.heading("#0", text="Punkt")
-        self.table.column("#0", width=75, stretch=False)
+        self.table.column("#0", width=48, stretch=False)
+        self.table.heading("aktion", text="Aktion")
+        self.table.column("aktion", width=95, minwidth=85)
         for axis in TEACH_AXES:
             self.table.heading(axis, text=axis)
             self.table.column(axis, width=80, minwidth=55, anchor="e")
@@ -97,10 +104,13 @@ class TeachBetrieb(Handbetrieb):
         self.job_title.set(job.name if job else "Keine INFORM-Datei geladen")
         self.table.delete(*self.table.get_children())
         if job is not None:
-            for index, pose in enumerate(job.waypoints, start=1):
-                item = self.table.insert("", "end", text=str(index), values=tuple(
-                    self.axis_value(axis, steps) for axis, steps in zip(TEACH_AXES, pose)
-                ))
+            for index, step in enumerate(job.steps, start=1):
+                if isinstance(step, JobOutput):
+                    values = (step.label,)
+                else:
+                    values = ("Position", *(self.axis_value(axis, steps)
+                                            for axis, steps in zip(TEACH_AXES, step.steps)))
+                item = self.table.insert("", "end", text=str(index), values=values)
                 self.table.see(item)
         self.refresh_controls()
 
@@ -151,16 +161,16 @@ class TeachBetrieb(Handbetrieb):
                 self.stop_motion()
                 self.cart_message = "Die Steuerung hat den kartesischen Start nicht bestätigt."
         super().show(snapshot)
-        for channel, label in TOOL_OUTPUTS:
-            available = self.link is not None and snapshot is not None
-            status = ("Ein" if snapshot.outputs[channel] == "1" else "Aus") if available else "—"
-            self.tool_buttons[channel].configure(text=f"{label} · {status}",
-                                                 state="normal" if available else "disabled")
         self.refresh_controls()
 
-    def toggle_tool_output(self, channel):
-        if self.snapshot is not None:
-            self.switch_output(channel, self.snapshot.outputs[channel] == "0")
+    def record_output(self):
+        if self.job is None or not self.job.home_all:
+            return
+        channel = tuple(OUTPUT_LABELS)[self.output_choice.current()]
+        output = JobOutput(channel, self.output_action.current() == 0)
+        selection = self.table.selection()
+        after = self.table.index(selection[0]) if selection else None
+        self.capture_point(self.job, self.profile, output, after=after)
 
     def refresh_controls(self):
         try:
@@ -168,11 +178,13 @@ class TeachBetrieb(Handbetrieb):
             reason = ""
         except ValueError as error:
             pose, reason = None, str(error)
-        can_record = self.job is not None and self.job.home_all and pose is not None
+        job_loaded = self.job is not None and self.job.home_all
+        can_record = job_loaded and pose is not None
         self.record_button.configure(state="normal" if can_record else "disabled")
+        self.record_output_button.configure(state="normal" if job_loaded else "disabled")
         self.point_status.set(
-            f"{len(self.job.waypoints)} Punkte gespeichert." if can_record else
-            "Cube1.JBI laden, um Punkte aufzunehmen." if self.job is None or not self.job.home_all else reason
+            f"{len(self.job.steps)} Punkte gespeichert." if can_record else
+            "Eine RC2-Jobdatei laden, um Punkte aufzunehmen." if not job_loaded else reason
         )
         position = "TCP-Position · —"
         if self.geometry is not None and pose is not None:

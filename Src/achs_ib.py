@@ -5,7 +5,7 @@ from tkinter import messagebox, ttk
 
 from achsprofil import (
     AXES, DIRECTIONS, DRIVE_FIELDS, EMPTY, ENDSTOP_LABELS, ENDSTOPS, FIELDS,
-    INPUT_PINS, MAPPINGS, RAMP_FIELDS, SEEK_DIRECTIONS, SLOT_IDS, SLOT_LABELS, UNITS,
+    INPUT_PINS, MAPPINGS, MAX_JOG_RATE, MAX_PRODUCTION_RATE, RAMP_FIELDS, SEEK_DIRECTIONS, SLOT_IDS, SLOT_LABELS, UNITS,
     blank_profile, load_profile, profile_path, ramp_time, save_profile,
 )
 
@@ -70,7 +70,11 @@ class AchsInbetriebnahme:
 
         drives = ttk.LabelFrame(content, text="Antrieb und Inbetriebnahme", padding=10)
         drives.pack(fill="x", pady=(10, 8))
-        headers = ("Achse", "Treiberplatz", "Schritte / Einheit", "Jograte (Schr./s)", "Messweg", "Motor-DIR", "Ref.-Richtung", "Rampeneditor")
+        jog_limit = f"{MAX_JOG_RATE:,}".replace(",", ".")
+        production_limit = f"{MAX_PRODUCTION_RATE:,}".replace(",", ".")
+        headers = ("Achse", "Treiberplatz", "Schritte / Einheit", f"Jograte\nmax. {jog_limit} Schr./s",
+                   f"Produktionsgeschw.\nmax. {production_limit} Schr./s", "Messweg", "Motor-DIR",
+                   "Ref.-Richtung", "Rampeneditor")
         for column, heading in enumerate(headers):
             ttk.Label(drives, text=heading).grid(row=0, column=column, sticky="w", padx=4)
         choices = {"steckplatz": tuple(SLOT_LABELS.values()), "richtung": DIRECTIONS, "referenzrichtung": SEEK_DIRECTIONS}

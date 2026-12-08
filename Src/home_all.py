@@ -1,6 +1,8 @@
 """Gemeinsame Achsreihenfolge für Home All und Cube1."""
 
-from achsprofil import AXES, FIFTH_DRIVER_INDEX, RAMP_FIELDS, ramp_time
+from decimal import Decimal
+
+from achsprofil import AXES, FIFTH_DRIVER_INDEX, RAMP_FIELDS, limit_value, ramp_time
 from manuell import motion_arguments, reference_signature
 from manuell_link import Snapshot
 
@@ -10,7 +12,8 @@ HOME_AXES = ("A4", "A1", "A2", "A3")
 JOB_ACTIVE = ("HOME_A4", "HOME_A1_A3", "POSITION")
 
 
-def home_all_arguments(profile, target: tuple[int, ...] | None = None) -> tuple[int, ...]:
+def home_all_arguments(profile, target: tuple[int, ...] | None = None, *,
+                       production_percent: Decimal | None = None) -> tuple[int, ...]:
     targets = dict(zip(TEACH_AXES, target, strict=True)) if target is not None else {}
     arguments = []
     slots = set()
@@ -20,6 +23,11 @@ def home_all_arguments(profile, target: tuple[int, ...] | None = None) -> tuple[
             motion = motion_arguments(axis, values, home=target is None, direction=1)
             rise, fall = (ramp_time(values[field]) for field in RAMP_FIELDS)
             slot, _, _, invert, rate, span, ref, lower, upper, minimum, maximum, signature, seek = motion
+            if target is not None and production_percent is not None:
+                production_rate = limit_value(values["production_rate"])
+                if production_rate is None:
+                    raise ValueError("Produktionsgeschwindigkeit in Einstellungen eintragen.")
+                rate = max(1, int(int(production_rate) * production_percent / 100))
             if slot in slots:
                 raise ValueError("Treiberplatz mehrfach belegt.")
             slots.add(slot)
