@@ -46,7 +46,11 @@ class Snapshot:
     fifth_enabled: bool | None = None
     supports_switch_zero: bool = False
     supports_ramps: bool = False
+    supports_jobs: bool = False
+    job_id: int = 0
+    job_status: str = "IDLE"
     measurements: Measurements | None = None
+    pose: tuple[tuple[int, int], ...] | None = None
 
 
 def parse_snapshot(line: bytes, slot: int) -> Snapshot | None:
@@ -59,10 +63,24 @@ def parse_snapshot(line: bytes, slot: int) -> Snapshot | None:
         safe_drive_group = False
         fifth_enabled = None
         measurements = None
-        if prefix == "RC2_VIEW/8":
+        pose = None
+        job_id = 0
+        job_status = "IDLE"
+        if prefix in ("RC2_VIEW/9", "RC2_VIEW/A"):
+            idle_length = 19 if prefix == "RC2_VIEW/A" else 9
+            if len(drive_state) not in (3, idle_length):
+                return None
+            job_id = int(drive_state[1])
+            job_status = drive_state[2]
+            if len(drive_state) == idle_length:
+                measurements = parse_measurements(drive_state[-6:])
+                if prefix == "RC2_VIEW/A":
+                    pose = tuple((int(drive_state[i]), int(drive_state[i + 1])) for i in range(3, 13, 2))
+            drive_state = drive_state[:1]
+        elif prefix == "RC2_VIEW/8":
             measurements = parse_measurements(drive_state[1:])
             drive_state = drive_state[:1]
-        fifth_supported = prefix in ("RC2_VIEW/5", "RC2_VIEW/6", "RC2_VIEW/7", "RC2_VIEW/8")
+        fifth_supported = prefix in ("RC2_VIEW/5", "RC2_VIEW/6", "RC2_VIEW/7", "RC2_VIEW/8", "RC2_VIEW/9", "RC2_VIEW/A")
         if (prefix in ("RC2_VIEW/3", "RC2_VIEW/4") or fifth_supported) and drive_state in (["0"], ["1"], ["2"]):
             enabled = drive_state[0] != "0"
             safe_drive_group = fifth_supported or drive_state[0] != "2"
@@ -76,8 +94,10 @@ def parse_snapshot(line: bytes, slot: int) -> Snapshot | None:
             return None
         return Snapshot(slot, int(steps), int(reference), status, inputs, outputs, enabled, safe_drive_group,
                         prefix == "RC2_VIEW/4" or fifth_supported, fifth_enabled=fifth_enabled,
-                        supports_switch_zero=prefix in ("RC2_VIEW/6", "RC2_VIEW/7", "RC2_VIEW/8"),
-                        supports_ramps=prefix in ("RC2_VIEW/7", "RC2_VIEW/8"), measurements=measurements)
+                        supports_switch_zero=fifth_supported and prefix != "RC2_VIEW/5",
+                        supports_ramps=fifth_supported and prefix not in ("RC2_VIEW/5", "RC2_VIEW/6"),
+                        supports_jobs=prefix == "RC2_VIEW/A", job_id=job_id, job_status=job_status,
+                        measurements=measurements, pose=pose)
     except (ValueError, UnicodeError):
         return None
 
@@ -87,6 +107,8 @@ class ManualLink:
         self.lock = Lock()
         self.slot = 0
         self.motion: tuple[int, bytes] | None = None
+        self.job: tuple[int, bytes] | None = None
+        self.job_start = b""
         self.refreshed_at = 0.0
         self.outputs: dict[int, bool] = {}
         self.drives_requested: int | None = None
@@ -99,9 +121,24 @@ class ManualLink:
     def start(self, arguments: tuple[int, ...], ramps: tuple[int, int]) -> int:
         with self.lock:
             self.zero_requested = None
+            self.job = None
             command_id = randbelow(2**31 - 1) + 1
             params = " ".join(map(str, (command_id, *arguments, *ramps)))
             self.motion = (command_id, f"RC2_RAMP {params}\n".encode("ascii"))
+            self.refreshed_at = monotonic()
+            return command_id
+
+    def start_job(self, arguments: tuple[int, ...], *, positioning: bool = False) -> int:
+        with self.lock:
+            if self.drives_requested is not None:
+                raise RuntimeError("Antriebsfreigabe wird noch umgeschaltet.")
+            self.motion = None
+            self.zero_requested = None
+            command_id = randbelow(2**31 - 1) + 1
+            params = " ".join(map(str, (command_id, *arguments)))
+            command = "RC2_MOVEALL" if positioning else "RC2_HOMESTAGED"
+            self.job_start = f"{command} {params}\n".encode("ascii")
+            self.job = (command_id, f"RC2_KEEP {command_id}\n".encode("ascii"))
             self.refreshed_at = monotonic()
             return command_id
 
@@ -119,7 +156,7 @@ class ManualLink:
     def renew(self) -> bool:
         with self.lock:
             now = monotonic()
-            if self.motion is None or now - self.refreshed_at >= .18:
+            if (self.motion is None and self.job is None) or now - self.refreshed_at >= .18:
                 return False
             self.refreshed_at = now
             return True
@@ -127,6 +164,7 @@ class ManualLink:
     def stop(self):
         with self.lock:
             self.motion = None
+            self.job = None
             self.zero_requested = None
 
     def switch(self, channel: int, value: bool):
@@ -136,19 +174,25 @@ class ManualLink:
     def switch_drives(self, enabled: bool, *, include_fifth: bool = False):
         with self.lock:
             self.motion = None
+            self.job = None
             self.zero_requested = None
             self.drives_requested = int(enabled) + int(enabled and include_fifth)
 
     def set_zero(self, slot: int, signature: int, sensor: int = 0):
         with self.lock:
             self.motion = None
+            self.job = None
             self.zero_requested = (slot, signature, sensor)
 
     def take(self) -> tuple[int, bytes, int | None]:
         with self.lock:
             if monotonic() - self.refreshed_at >= .18:
                 self.motion = None
-            request_id, data = self.motion or (None, b"RC2_STOP\n")
+                self.job = None
+            request_id, data = self.motion or self.job or (None, b"RC2_STOP\n")
+            if self.job is not None and self.job_start:
+                data = self.job_start
+            self.job_start = b""
             if self.drives_requested is not None:
                 data += f"RC2_EN {self.drives_requested}\n".encode("ascii")
                 self.drives_requested = None

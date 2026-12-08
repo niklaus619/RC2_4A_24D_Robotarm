@@ -1,8 +1,0 @@
-/JOB
-//NAME ANZEIGE
-//POS
-///NPOS 0,0,0,0,0,0
-//INST
-NOP
-' Beispiel fuer die lokale Dateivorschau
-END

@@ -1,0 +1,11 @@
+{
+  "freigegeben": false,
+  "referenzsignaturen": [414716255, 232784585, 1786959380, 1633246774],
+  "achsen": {
+    "A1": {"punkt_mm": null, "richtung": null},
+    "A2": {"punkt_mm": null, "richtung": null},
+    "A3": {"punkt_mm": null, "richtung": null},
+    "A4": {"punkt_mm": null, "richtung": null}
+  },
+  "tcp": {"position_mm": null, "x": null, "z": null}
+}

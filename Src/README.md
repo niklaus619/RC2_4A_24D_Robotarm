@@ -6,10 +6,10 @@ Im Terminal des Repositorys einmal pySerial installieren und dann die Startdatei
 
 ```powershell
 python -m pip install -r Src/requirements.txt
-python Src/bedienung.py
+python "Src/Home All.py"
 ```
 
-Die Oberfläche verwendet Tkinter aus der Python-Installation. **INFORM-Datei laden** funktioniert auch offline. Zum Ausprobieren liegt [ANZEIGE.JBI](beispiele/ANZEIGE.JBI) bei. Die Vorschau prüft die Grundstruktur und zeigt Jobname, Positionsdatensätze und Anweisungen. Sie führt keine Bewegungs- oder Befehlsprüfung durch. Die Datei bleibt auf dem PC.
+Die Oberfläche verwendet Tkinter aus der Python-Installation. **INFORM-Datei laden** funktioniert auch offline. Die Vorschau prüft die Grundstruktur und zeigt Jobname, Positionsdatensätze und Anweisungen. Cube1 unterstützt `RC2_HOME ALL` und die mit **Teach-Punkt speichern** erstellten `RC2_MOVEJ`-Anweisungen.
 
 ## USB-Verbindung zum Mega 2560
 
@@ -30,7 +30,7 @@ pio run -d Src/firmware
 pio run -d Src/firmware -t upload --upload-port COM3
 ```
 
-Im RC2_4A-Modus meldet die Oberfläche **Verbunden** nach der Antwort des Boards. Die Firmware verwendet 115200 Baud, deaktiviert die RAMPS-Treiber und schaltet Ventil D8, Lüfter D9 und Pumpe D10 aus. [Archiv-Auswertung](../Archiv-Auswertung.md) · [INFORM-Dateiaufbau](https://knowledge.motoman.com/hc/en-us/articles/21577951275031-INFORM-Header-Fields)
+Im RC2_4A-Modus meldet die Oberfläche **Verbunden** nach der Antwort des Boards. Die Firmware verwendet 115200 Baud und startet mit deaktivierten RAMPS-Treibern und ausgeschalteten Ausgängen D8 bis D10. **Home All** und **Cube1** benötigen die aktualisierte RC2-Firmware. [Archiv-Auswertung](../Archiv-Auswertung.md) · [INFORM-Dateiaufbau](https://knowledge.motoman.com/hc/en-us/articles/21577951275031-INFORM-Header-Fields)
 
 ## Achs-Inbetriebnahme mit Endschaltern
 
@@ -38,7 +38,7 @@ Im RC2_4A-Modus meldet die Oberfläche **Verbunden** nach der Antwort des Boards
 2. Den Serial Monitor schließen, in der Oberfläche **RC2_4A-Firmware** auswählen und zum bekannten COM-Port verbinden. Danach **Einstellungen** öffnen.
 3. Jeden mechanischen Schalter bei stehender Maschine einzeln von Hand drücken, kurz halten und wieder loslassen. Oben zeigt die Oberfläche den wechselnden Eingang an. Die RAMPS-Eingangsleiste führt X−/X+ auf D3/D2, Y−/Y+ auf D14/D15 und Z−/Z+ auf D18/D19. Auch A13–A15 sind sichtbar, falls die tatsächliche Verdrahtung einen der Thermistor-Eingänge verwendet.
 4. Bei der passenden Achse den Eingang als **Referenzschalter**, **Min-Schalter** oder **Max-Schalter** wählen. Der ausgewählte Pegel ist der Zustand beim Drücken. Bei einem potentialfreien Kontakt zwischen Signal und GND mit Pull-up ist ein Schließer typischerweise **LOW** und ein Öffner **HIGH**. Maßgeblich ist der beobachtete Pegel bei deinem Schalter. Der zugeordnete Zustand muss in der Oberfläche beim Drücken von **Frei** auf **Betätigt** wechseln und beim Loslassen zurückwechseln.
-5. Je Achse die passende Einheit wählen und bekannte Softwaregrenzen eintragen. **Achsprofil speichern** legt unter Windows die Datei `%LOCALAPPDATA%\RC2_4A\achsen.json` ab. Ein Schalter kann für dieselbe Achse zugleich Referenz und ein Wegende markieren, wenn der aktive Pegel übereinstimmt.
+5. Je Achse die passende Einheit wählen und bekannte Softwaregrenzen eintragen. **Achsprofil speichern** schreibt in [Axis/achsen.json](../Axis/achsen.json) im Repository. Ein Schalter kann für dieselbe Achse zugleich Referenz und ein Wegende markieren, wenn der aktive Pegel übereinstimmt.
 
 Die Eingänge werden mit Pull-up gelesen. Vor einem Umbau der Verdrahtung Versorgung und USB trennen. Für potentialfreie mechanische Schalter Signal und GND am tatsächlichen Shield identifizieren. Die 12-V-Lastversorgung gehört an die Leistungsklemmen. [RAMPS-Pinbelegung aus dem Archiv](../Archiv/24D-Robot%20arm%20EN/24D%20Robot%20arm/Circuit%20diagram/Sheild%20board%201.5/Sheild%20board%201.5.jpg) · [Mechanische Endschalter](https://reprap.org/wiki/Mechanical_Endstop)
 
@@ -47,9 +47,9 @@ Die Eingänge werden mit Pull-up gelesen. Vor einem Umbau der Verdrahtung Versor
 Unter **Treiberplatz** entsprechen **Steller 1** bis **Steller 5** der aufgedruckten RAMPS-Reihenfolge X, Y, Z, E0 und E1. Wähle pro Achse A1 bis A5 den Platz, an dem der zugehörige Motor tatsächlich steckt. Eine Achse ohne zugewiesenen Platz lässt sich im Handbetrieb nicht verfahren.
 
 1. In **Einstellungen** pro Achse den Treiberplatz, den Referenzschalter, die Einheit, die Schritte pro Einheit, die Jograte in Schritten pro Sekunde, den Messweg in der gewählten Einheit, die Motor-DIR-Polarität und die Referenzrichtung eintragen. Die Einstellungen speichern. Der Messweg begrenzt den maximalen Suchweg der Referenzfahrt und den Bereich um den Nullpunkt beim anschließenden Einmessen. Die Jograte ist auf 10 000 Schritte pro Sekunde begrenzt. Zum ersten Test eine kleine Jograte und einen kurzen mechanisch vertretbaren Messweg wählen.
-2. Bei abgesichertem Arbeitsbereich und geprüfter Schalteranzeige **Handbetrieb** öffnen und **Antriebe ein** klicken. Die Firmware gibt die ersten vier Treiberplätze frei. Steller 5 wird gemeinsam freigegeben, sobald ihm beim Einschalten eine Achse zugewiesen ist und die aktualisierte Firmware verbunden ist. Bei eingeschalteter Lastversorgung bestromen die freigegebenen Treiber ihre Motoren im Stillstand. Dann die gewünschte Achse zum Verfahren auswählen und einmal auf **Referenzfahrt** klicken. Die Achse sucht den zugewiesenen Schalter in der eingestellten Richtung. Ist er beim Start bereits betätigt, fährt die Achse zunächst in Gegenrichtung frei. Danach sucht sie den Schalter erneut und setzt die Position beim Ansprechen auf null. **Stopp** bricht die Fahrt ab. Der eingestellte Messweg beendet die Suche, falls der Schalter ausbleibt. Für einen Schalter, der beim Betätigen auf HIGH geht, muss die Einstellung entsprechend **HIGH** lauten.
-3. Steht die Achse bereits am betätigten Referenzschalter, kannst du mit **Referenz übernehmen** die Position im Stillstand auf null setzen. Danach **−** oder **+** gedrückt halten, um zu verfahren. Beim Loslassen bremst die Achse bis zum Stillstand. Beim Joggen gilt der gemeinsame Bereich aus Messweg und Softwaregrenzen. Die Firmware sperrt die Fahrt weiter in Richtung eines betätigten Endschalters. Die Anzeige berechnet die Position aus den ausgegebenen Motorschritten.
-4. Die Taste loslassen und nach dem Stillstand **Als Software-Min. speichern** oder **Als Software-Max. speichern** drücken. Der Wert geht in das lokale Achsprofil und wird bei der nächsten Jog-Bewegung an die Firmware gesendet.
+2. Bei abgesichertem Arbeitsbereich und geprüfter Schalteranzeige **Handbetrieb** öffnen und **Antriebe ein** klicken. Für Cube1 müssen alle benötigten Treiber einschliesslich Steller 5 freigegeben sein. Bei eingeschalteter Lastversorgung bestromen die freigegebenen Treiber ihre Motoren im Stillstand. Eine einzelne **Referenzfahrt** sucht den zugewiesenen Schalter mit der eingestellten Jograte, fährt nach dem ersten Kontakt frei und tastet den Schalter anschliessend mit einem Fünftel der Jograte erneut an. Erst der zweite Kontakt setzt die Position auf null. **Stopp** bricht die Fahrt ab. Der Messweg begrenzt jede Such- und Freifahrphase. Für einen Schalter, der beim Betätigen auf HIGH geht, muss die Einstellung entsprechend **HIGH** lauten.
+3. Starte auch bei bereits betätigtem Referenzschalter die **Referenzfahrt**. Die Achse fährt zunächst vom Schalter weg. Nach dem zweiten bestätigten Schalterkontakt übernimmt sie den Nullpunkt automatisch und **−** und **+** stehen zum Verfahren bereit. Beim Loslassen bremst die Achse bis zum Stillstand. Beim Joggen gilt der gemeinsame Bereich aus Messweg und Softwaregrenzen. Die Firmware sperrt die Fahrt weiter in Richtung eines betätigten Endschalters. Die Anzeige berechnet die Position aus den ausgegebenen Motorschritten.
+4. Die Taste loslassen und nach dem Stillstand **Als Software-Min. speichern** oder **Als Software-Max. speichern** drücken. Der Wert geht in das Achsprofil im Repository und wird bei der nächsten Jog-Bewegung an die Firmware gesendet.
 
 ### A5 · Greifer ohne Endschalter
 
@@ -60,6 +60,23 @@ Für A5 den tatsächlich verdrahteten Treiberplatz wählen. Die drei Schalterzuw
 Unter **Einstellungen → Rampeneditor** je Achse **Anfahrzeit** und **Bremszeit** in Millisekunden einstellen, **Übernehmen** klicken und das Achsprofil speichern. Die Zeiten beziehen sich auf den Übergang zwischen Stillstand und eingestellter Jograte. Erlaubt sind 0 bis 5 000 ms. Mit 0 ms ist die entsprechende Rampe ausgeschaltet. Vorhandene Profile erhalten beim Öffnen standardmässig je 250 ms.
 
 Die Firmware beschleunigt beim Joggen und bei der Referenzfahrt. Sie bremst beim Loslassen von **−** oder **+** und vor berechenbaren Weggrenzen. Ein Endschalter, **Stopp** und eine abgelaufene Fahrfreigabe beenden die Schrittausgabe sofort.
+
+### Home All und Teach-Punkte für Cube1
+
+1. Mit der aktualisierten RC2-Firmware verbinden und im **Handbetrieb** die benötigten Antriebe freigeben.
+2. Im **Handbetrieb** auf **Home All** klicken. A4 referenziert zuerst. Erst nach ihrem zweiten Schalterkontakt starten A1, A2 und A3 gemeinsam. Jede Achse fährt nach dem ersten Kontakt frei und tastet ihren Schalter mit einem Fünftel der Jograte erneut an. Der zweite Kontakt setzt den Nullpunkt. A5 behält ihre Position. **Stopp** bricht die Referenzfahrt ab.
+3. **Teach-Betrieb** öffnen und [Jobs/Cube1.JBI](../Jobs/Cube1.JBI) laden. In **Achsen** zum gewünschten Punkt joggen, anhalten und **Teach-Punkt speichern** drücken. Das Fenster zeigt die gespeicherten Punkte an. Die Datei enthält die Positionen von A1 bis A4 in Motorschritten.
+4. Den Teach-Betrieb schliessen und **RC2-Job ausführen** drücken. Cube1 startet erneut Home All und fährt anschliessend die gespeicherten Punkte in der Reihenfolge des Teachens an. Die Firmware prüft Referenzen, Endschalter und Softwaregrenzen. **Job stoppen** bricht den gesamten Ablauf ab, auch wenn nur A4 verfahren wird.
+
+Im Teach-Betrieb schalten **Ventil** (DO 1 / D8) und **Pumpe** (DO 3 / D10) ihre Ausgänge einzeln um. Die Knöpfe zeigen den Zustand, den der Controller zurückmeldet.
+
+**Global** verfährt den Werkzeugpunkt entlang der feststehenden Weltachsen. **TCP** verwendet die Ausrichtung des Werkzeugs beim Klick. Beide Modi verfahren XYZ in Schritten von 0,1 bis 1 mm. A4 hält dabei ihren Gelenkwinkel. Die Ausrichtung des Werkzeugs kann sich durch die Bewegung von A1–A3 ändern.
+
+Für Global und TCP die Kinematik am tatsächlichen Aufbau vermessen. [Axis/geometrie.json](../Axis/geometrie.json) beschreibt vier seriell angeordnete, unabhängige Drehgelenke. Alle Angaben beziehen sich auf ein gemeinsames, rechtshändiges Weltkoordinatensystem, wenn A1 bis A4 auf ihrem referenzierten Nullpunkt stehen.
+
+- Pro Achse einen Punkt auf der Drehachse in mm und einen Richtungsvektor entlang der Drehachse eintragen. Die positive Gelenkbewegung folgt der Rechte-Hand-Regel um diesen Vektor.
+- Unter `tcp` den Werkzeugpunkt in mm und die rechtwinkligen Richtungsvektoren `x` und `z` des Werkzeugs in derselben Referenzpose eintragen.
+- Die Referenzsignaturen müssen zum Achsprofil passen. Nach einer Änderung der Referenz oder Schrittumrechnung die Geometrie erneut prüfen und erst danach `freigegeben` auf `true` setzen. Anschliessend den Teach-Betrieb neu öffnen.
 
 ### Temperatur und Versorgungsspannung
 
@@ -74,4 +91,4 @@ Die MCP9808-Adressen richten sich nach der Achse, der der Sensor am Motorgehäus
 
 **Stopp**, Fokusverlust und das Verlassen einer gedrückt gehaltenen Taste beenden die Fahrfreigabe. Bei ausbleibenden USB-Meldungen läuft die Fahrfreigabe 250 ms nach der letzten gültigen Verlängerung aus. Die Treiber behalten dabei ihr Haltemoment. **Antriebe aus** stoppt zuerst die Schrittausgabe und schaltet dann alle Treiber ab. Stütze Achsen, die absinken können, vor dem Ausschalten mechanisch ab. Nach dem Aus- und Einschalten müssen die Achsen neu referenziert werden. Beim Start oder Reset sind alle Antriebe ausgeschaltet. Für die Inbetriebnahme am angetriebenen Roboter muss eine unabhängige Möglichkeit zum Abschalten der Lastversorgung erreichbar sein.
 
-Im **Handbetrieb** werden die Eingangspegel und der vom Controller gelesene Schaltzustand für DO 1 / D8 (Ventil), DO 2 / D9 (Lüfter) und DO 3 / D10 (Pumpe) angezeigt. **Ein** und **Aus** schalten Ventil und Pumpe einzeln. D9 schaltet automatisch ein, sobald die Treiber freigegeben sind, und bleibt während der Freigabe an. **Ein** und **Aus** setzen beim Lüfter den manuellen Zustand, der bei ausgeschalteten Antrieben wirksam ist. Die Anzeige beschreibt den tatsächlichen Controller-Pin. Bei USB-Verlust hält die Firmware den letzten Ausgangszustand bis zum erneuten Schalten oder Reset. Bei Reset starten D8–D10 ausgeschaltet. Die Jobdatei bleibt eine lokale INFORM-Vorschau.
+Im **Handbetrieb** werden die Eingangspegel und der vom Controller gelesene Schaltzustand für DO 1 / D8 (Ventil), DO 2 / D9 (Lüfter) und DO 3 / D10 (Pumpe) angezeigt. **Ein** und **Aus** schalten Ventil und Pumpe einzeln. D9 schaltet automatisch ein, sobald die Treiber freigegeben sind, und bleibt während der Freigabe an. **Ein** und **Aus** setzen beim Lüfter den manuellen Zustand, der bei ausgeschalteten Antrieben wirksam ist. Die Anzeige beschreibt den tatsächlichen Controller-Pin. Bei USB-Verlust hält die Firmware den letzten Ausgangszustand bis zum erneuten Schalten oder Reset. Bei Reset starten D8–D10 ausgeschaltet. Andere INFORM-Befehle werden weiterhin nur angezeigt, nicht ausgeführt.

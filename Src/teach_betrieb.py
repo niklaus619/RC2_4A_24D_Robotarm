@@ -1,0 +1,229 @@
+"""Teach-Fenster mit Achs-Jog, kartesischen Einzelschritten und Punktaufnahme."""
+
+from time import monotonic
+import tkinter as tk
+from tkinter import ttk
+
+from achsprofil import SLOTS, limit_value
+from home_all import JOB_ACTIVE, TEACH_AXES, teach_pose
+from kinematik import jog_arguments, load_geometry
+from manuell import Handbetrieb, job_fault_text
+
+
+TOOL_OUTPUTS = ((0, "Ventil"), (2, "Pumpe"))
+
+
+class TeachBetrieb(Handbetrieb):
+    def __init__(self, parent, on_close, link, snapshot, job, open_job, capture):
+        self.open_job = open_job
+        self.capture_point = capture
+        self.job = job
+        self.cart_request = None
+        self.cart_message = ""
+        self.snapshot_at = 0.0
+        super().__init__(parent, on_close, link, snapshot)
+        self.window.title("RC2_4A · Teach-Betrieb")
+        self.window.minsize(520, 350)
+        self.update_job(job)
+
+    def build_extras(self, content):
+        modes = ttk.Frame(content)
+        modes.pack(fill="x", before=self.jog, pady=(0, 8))
+        self.mode = tk.StringVar(master=self.window, value="Achsen")
+        for name in ("Achsen", "Global", "TCP"):
+            ttk.Radiobutton(modes, text=name, value=name, variable=self.mode,
+                            command=self.change_mode).pack(side="left", padx=(0, 12))
+        self.tool_buttons = {}
+        for channel, label in reversed(TOOL_OUTPUTS):
+            button = ttk.Button(modes, width=13, text=f"{label} · —",
+                                command=lambda output=channel: self.toggle_tool_output(output))
+            button.pack(side="right", padx=(6, 0))
+            self.tool_buttons[channel] = button
+        for button in self.capture_buttons:
+            button.grid_remove()
+
+        self.cartesian = ttk.LabelFrame(content, text="Kartesisch verfahren", padding=10)
+        self.step = tk.StringVar(master=self.window, value="1")
+        self.cart_position = tk.StringVar(master=self.window)
+        self.cart_status = tk.StringVar(master=self.window)
+        ttk.Label(self.cartesian, textvariable=self.cart_position).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(self.cartesian, text="Schrittweite (mm)").grid(row=1, column=0, sticky="w")
+        ttk.Entry(self.cartesian, textvariable=self.step, width=7).grid(row=1, column=1, sticky="w")
+        ttk.Button(self.cartesian, text="Stopp", command=self.stop_motion).grid(row=1, column=2, sticky="ew")
+        self.cart_buttons = []
+        for axis, name in enumerate("XYZ"):
+            ttk.Label(self.cartesian, text=name).grid(row=axis + 2, column=0, sticky="w")
+            for column, sign in enumerate((-1, 1), start=1):
+                button = ttk.Button(self.cartesian, text="−" if sign < 0 else "+",
+                                    command=lambda i=axis, d=sign: self.move_cartesian(i, d))
+                button.grid(row=axis + 2, column=column, padx=3, pady=2, sticky="ew")
+                self.cart_buttons.append(button)
+        ttk.Label(self.cartesian, textvariable=self.cart_status, wraplength=480).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(6, 0)
+        )
+
+        points = self.points = ttk.LabelFrame(content, text="Teach-Punkte", padding=10)
+        points.pack(fill="both", expand=True, pady=(10, 0))
+        self.job_title = tk.StringVar(master=self.window)
+        self.point_status = tk.StringVar(master=self.window)
+        ttk.Label(points, textvariable=self.job_title).pack(anchor="w")
+        actions = ttk.Frame(points)
+        actions.pack(fill="x", pady=(4, 6))
+        ttk.Button(actions, text="INFORM-Datei laden …", command=self.choose_job).pack(side="left")
+        self.record_button = ttk.Button(actions, text="Teach-Punkt speichern", command=self.record)
+        self.record_button.pack(side="right")
+        listing = ttk.Frame(points)
+        listing.pack(fill="both", expand=True)
+        self.table = ttk.Treeview(listing, columns=TEACH_AXES, show="tree headings", height=4)
+        self.table.heading("#0", text="Punkt")
+        self.table.column("#0", width=75, stretch=False)
+        for axis in TEACH_AXES:
+            self.table.heading(axis, text=axis)
+            self.table.column(axis, width=80, minwidth=55, anchor="e")
+        scroll = ttk.Scrollbar(listing, orient="vertical", command=self.table.yview)
+        self.table.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.table.pack(side="left", fill="both", expand=True)
+        ttk.Label(points, textvariable=self.point_status, wraplength=480).pack(anchor="w", pady=(4, 0))
+        self.geometry = None
+        try:
+            self.geometry = load_geometry(self.profile)
+            self.geometry_error = ""
+        except (OSError, ValueError, OverflowError) as error:
+            self.geometry_error = str(error)
+
+    def update_job(self, job):
+        self.job = job
+        self.job_title.set(job.name if job else "Keine INFORM-Datei geladen")
+        self.table.delete(*self.table.get_children())
+        if job is not None:
+            for index, pose in enumerate(job.waypoints, start=1):
+                item = self.table.insert("", "end", text=str(index), values=tuple(
+                    self.axis_value(axis, steps) for axis, steps in zip(TEACH_AXES, pose)
+                ))
+                self.table.see(item)
+        self.refresh_controls()
+
+    def axis_value(self, axis, steps):
+        values = self.profile[axis]
+        conversion = limit_value(values["schritte_pro_einheit"])
+        return f"{steps / conversion:.3f} {values['einheit']}" if conversion else str(steps)
+
+    def choose_job(self):
+        self.stop_motion()
+        self.open_job(parent=self.window)
+
+    def change_mode(self):
+        self.stop_motion()
+        self.cart_message = ""
+        if self.mode.get() == "Achsen":
+            self.cartesian.pack_forget()
+            self.jog.pack(fill="x", before=self.points)
+        else:
+            self.jog.pack_forget()
+            self.cartesian.pack(fill="x", before=self.points)
+        self.refresh_controls()
+
+    def idle_pose(self):
+        state = self.snapshot
+        if (
+            self.link is None or state is None or not state.supports_jobs or not state.drives_enabled or
+            not state.safe_drive_group or
+            self.drive_pending is not None or state.pose is None or state.job_status in JOB_ACTIVE or
+            self.held or self.reference_request is not None or self.brake_request is not None or
+            self.cart_request is not None or monotonic() < self.capture_after or
+            monotonic() - self.snapshot_at >= .4
+        ):
+            raise ValueError("Für die Punktaufnahme oder kartesische Fahrt müssen die Antriebe freigegeben sein und alle Achsen stillstehen.")
+        if not state.fifth_enabled and any(self.profile[axis]["steckplatz"] == SLOTS[-1] for axis in TEACH_AXES):
+            raise ValueError("Steller 5 für die zugewiesene Achse freigeben.")
+        return teach_pose(self.profile, state)
+
+    def show(self, snapshot):
+        self.snapshot_at = monotonic() if snapshot is not None else 0
+        if self.cart_request is not None and snapshot is not None:
+            if snapshot.job_id == self.cart_request and snapshot.job_status not in JOB_ACTIVE:
+                status = snapshot.job_status
+                self.stop_motion()
+                self.cart_message = ("Schritt abgeschlossen." if status == "DONE"
+                                     else job_fault_text(status, self.profile))
+            elif snapshot.request_id == self.cart_request and snapshot.job_id != self.cart_request:
+                self.stop_motion()
+                self.cart_message = "Die Steuerung hat den kartesischen Start nicht bestätigt."
+        super().show(snapshot)
+        for channel, label in TOOL_OUTPUTS:
+            available = self.link is not None and snapshot is not None
+            status = ("Ein" if snapshot.outputs[channel] == "1" else "Aus") if available else "—"
+            self.tool_buttons[channel].configure(text=f"{label} · {status}",
+                                                 state="normal" if available else "disabled")
+        self.refresh_controls()
+
+    def toggle_tool_output(self, channel):
+        if self.snapshot is not None:
+            self.switch_output(channel, self.snapshot.outputs[channel] == "0")
+
+    def refresh_controls(self):
+        try:
+            pose = self.idle_pose()
+            reason = ""
+        except ValueError as error:
+            pose, reason = None, str(error)
+        can_record = self.job is not None and self.job.home_all and pose is not None
+        self.record_button.configure(state="normal" if can_record else "disabled")
+        self.point_status.set(
+            f"{len(self.job.waypoints)} Punkte gespeichert." if can_record else
+            "Cube1.JBI laden, um Punkte aufzunehmen." if self.job is None or not self.job.home_all else reason
+        )
+        position = "TCP-Position · —"
+        if self.geometry is not None and pose is not None:
+            angles = tuple(steps / limit_value(self.profile[axis]["schritte_pro_einheit"])
+                           for axis, steps in zip(TEACH_AXES, pose))
+            xyz, _ = self.geometry.forward(angles)
+            position = "TCP im Weltsystem   " + "   ".join(f"{name} {v:.2f} mm" for name, v in zip("XYZ", xyz))
+        self.cart_position.set(position)
+        for button in self.cart_buttons:
+            button.configure(state="normal" if self.geometry is not None and pose is not None else "disabled")
+        self.cart_status.set(self.geometry_error or self.cart_message or reason or
+                             "Ein Klick verfährt um einen Schritt. A4 bleibt für XYZ auf ihrem aktuellen Gelenkwinkel.")
+
+    def record(self):
+        try:
+            pose = self.idle_pose()
+        except ValueError as error:
+            self.point_status.set(str(error))
+            return
+        self.capture_point(self.job, self.profile, pose)
+
+    def move_cartesian(self, axis, sign):
+        if self.geometry is None or self.mode.get() == "Achsen":
+            return
+        try:
+            pose = self.idle_pose()
+            distance = limit_value(self.step.get())
+            if distance is None or distance <= 0:
+                raise ValueError("Eine positive kartesische Schrittweite eingeben.")
+            arguments = jog_arguments(self.geometry, self.profile, pose, axis, sign * distance,
+                                      tool=self.mode.get() == "TCP")
+            self.cart_request = self.link.start_job(arguments, positioning=True)
+        except (ValueError, RuntimeError) as error:
+            self.cart_message = str(error)
+        else:
+            self.cart_message = "Kartesischer Schritt läuft."
+            self.renew_motion()
+        self.refresh_controls()
+
+    def renew_motion(self):
+        if self.cart_request is None:
+            super().renew_motion()
+        elif self.link is not None and self.link.renew():
+            self.lease_timer = self.window.after(60, self.renew_motion)
+        else:
+            self.stop_motion()
+            self.cart_message = "Fahrfreigabe abgelaufen."
+
+    def stop_motion(self, _event=None):
+        if self.cart_request is not None:
+            self.capture_after = monotonic() + .35
+            self.cart_message = "Kartesischer Schritt gestoppt."
+            self.cart_request = None
+        return super().stop_motion(_event)

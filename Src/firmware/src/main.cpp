@@ -16,7 +16,7 @@ constexpr size_t TokenLength = 16;
 constexpr uint8_t ValvePin = 8;
 constexpr uint8_t FanPin = 9;
 constexpr uint8_t PumpPin = 10;
-char line[128];
+char line[512];
 size_t length = 0;
 bool overflow = false;
 

@@ -36,23 +36,60 @@ struct Motion {
     unsigned long rampTick = 0;
     unsigned long switchSince = 0;
     unsigned long signature = 0;
-    long remaining = 0, minimum = 0, maximum = 0;
+    long remaining = 0, span = 0, minimum = 0, maximum = 0;
     uint8_t slot = 0;
     int8_t direction = 0, seekDirection = 0, ref = 0, minSwitch = 0, maxSwitch = 0;
-    bool home = false, backingOff = false, invert = false;
+    bool home = false, invert = false, homeComplete = false, jobMember = false;
+    uint8_t homePhase = 0;
+    int8_t blockedSwitch = 0;
     bool braking = false;
-    uint16_t targetRate = 0, riseMs = 0, fallMs = 0;
+    uint16_t targetRate = 0, fineRate = 0, riseMs = 0, fallMs = 0;
     float rate = 0;
+    const __FlashStringHelper* status = nullptr;
+    bool pending = false;
+    long target = 0;
 };
-Motion motion;
-const __FlashStringHelper* status = nullptr;
+Motion motions[AxisCount];
 DriveMode driveMode = DrivesOff;
 bool manualFan = false;
+struct HomeJob {
+    unsigned long id = 0;
+    bool running = false;
+    bool firstStage = false;
+    int8_t blockedSlot = -1;
+    int8_t blockedSwitch = 0;
+    const __FlashStringHelper* status = nullptr;
+};
+HomeJob homeJob;
 
-void stop(const __FlashStringHelper* reason) {
-    if (motion.direction) {
-        motion.direction = 0;
-        status = reason;
+enum HomePhase : uint8_t { HomeNone, HomeInitialBackoff, HomeFastSeek, HomeRelease, HomeFineSeek };
+
+bool anyMotionActive() {
+    for (const Motion& motion : motions) {
+        if (motion.direction) return true;
+    }
+    return false;
+}
+
+void stop(Motion& motion, const __FlashStringHelper* reason) {
+    if (motion.direction) motion.direction = 0;
+    motion.status = reason;
+}
+
+void stopAll(const __FlashStringHelper* reason) {
+    if (homeJob.running) {
+        for (uint8_t slot = 0; slot < AxisCount; ++slot) {
+            Motion& motion = motions[slot];
+            if (!motion.jobMember || motion.id != homeJob.id) continue;
+            positions[slot].reference = 0;
+            positions[slot].manualReference = false;
+        }
+        homeJob.running = false;
+        homeJob.status = F("STOP");
+    }
+    for (Motion& motion : motions) {
+        motion.pending = false;
+        if (motion.direction) stop(motion, reason);
     }
 }
 
@@ -66,7 +103,7 @@ bool driverEnabled(DriveMode mode, uint8_t slot) {
 
 void setDrives(DriveMode mode) {
     if (driveMode == mode) return;
-    stop(F("STOPP"));
+    stopAll(F("STOPP"));
     for (uint8_t slot = 0; slot < AxisCount; ++slot) {
         const bool enabled = driverEnabled(mode, slot);
         digitalWrite(Drivers[slot].enable, enabled ? LOW : HIGH);
@@ -74,17 +111,17 @@ void setDrives(DriveMode mode) {
             positions[slot].reference = 0;
             positions[slot].manualReference = false;
         }
+        motions[slot].status = mode == DrivesOff ? F("ANTRIEBE_AUS") : F("BEREIT");
     }
     driveMode = mode;
     updateFan();
-    status = mode == DrivesOff ? F("ANTRIEBE_AUS") : F("BEREIT");
 }
 
 bool active(int8_t sensor) {
     return sensor && digitalRead(EndstopPins[abs(sensor) - 1]) == (sensor > 0 ? HIGH : LOW);
 }
 
-void setDirection(int8_t value) {
+void setDirection(Motion& motion, int8_t value) {
     motion.direction = value;
     digitalWrite(Drivers[motion.slot].direction, (value > 0) != motion.invert);
     motion.lastStep = micros();
@@ -93,7 +130,7 @@ void setDirection(int8_t value) {
     motion.interval = (1000000UL + motion.targetRate - 1) / motion.targetRate;
 }
 
-bool updateRamp(long distance) {
+bool updateRamp(Motion& motion, long distance) {
     if (!motion.riseMs && !motion.fallMs) return true;
     const unsigned long now = millis();
     const unsigned long elapsed = now - motion.rampTick;
@@ -102,7 +139,7 @@ bool updateRamp(long distance) {
         if (motion.braking) {
             motion.rate -= static_cast<float>(motion.targetRate) * elapsed / motion.fallMs;
             if (motion.rate < 1) {
-                stop(F("STOPP"));
+                stop(motion, F("STOPP"));
                 return false;
             }
         } else {
@@ -133,16 +170,18 @@ bool readArguments(long* values, uint8_t count) {
 }
 
 void setZero(long slot, long signature, long sensor) {
-    if (slot < 0 || slot >= AxisCount || signature <= 0 || motion.direction || !driverEnabled(driveMode, slot)) return;
+    if (slot < 0 || slot >= AxisCount || signature <= 0 || anyMotionActive() || homeJob.running ||
+        !driverEnabled(driveMode, slot)) return;
+    Motion& motion = motions[slot];
     if (sensor < -9 || sensor > 9 || (sensor != 0 && !active(sensor))) {
-        status = F("REFERENZSCHALTER_FREI");
+        motion.status = F("REFERENZSCHALTER_FREI");
         return;
     }
     Position& position = positions[slot];
     position.steps = 0;
     position.reference = signature;
     position.manualReference = sensor == 0;
-    status = sensor == 0 ? F("NULLPUNKT_OK") : F("REFERENZ_OK");
+    motion.status = sensor == 0 ? F("NULLPUNKT_OK") : F("REFERENZ_OK");
 }
 
 void startMotion(const long* args, long riseMs = 0, long fallMs = 0) {
@@ -159,56 +198,236 @@ void startMotion(const long* args, long riseMs = 0, long fallMs = 0) {
         maxSwitch < -9 || maxSwitch > 9 || minimum < -span || maximum > span ||
         minimum >= maximum || signature <= 0 ||
         riseMs < 0 || riseMs > MaxRampMs || fallMs < 0 || fallMs > MaxRampMs) {
-        stop(F("STOPP"));
-        status = F("PARAMETER");
+        stopAll(F("STOPP"));
+        motions[slot >= 0 && slot < AxisCount ? slot : 0].status = F("PARAMETER");
+        return;
+    }
+    if (homeJob.running) {
+        motions[slot].status = F("JOB_AKTIV");
         return;
     }
     if (!driverEnabled(driveMode, slot)) {
-        stop(F("STOPP"));
-        motion.id = id;
-        status = driveMode == DrivesOff ? F("ANTRIEBE_AUS") : F("STELLER_5_AUS");
+        stopAll(F("STOPP"));
+        motions[slot].id = id;
+        motions[slot].status = driveMode == DrivesOff ? F("ANTRIEBE_AUS") : F("STELLER_5_AUS");
         return;
     }
-    if (motion.id == static_cast<unsigned long>(id)) {
-        if (motion.direction && static_cast<long>(millis() - motion.deadline) < 0) {
-            motion.deadline = millis() + LeaseMs;
+    Motion& current = motions[slot];
+    if (current.id == static_cast<unsigned long>(id)) {
+        if (current.direction && static_cast<long>(millis() - current.deadline) < 0) {
+            current.deadline = millis() + LeaseMs;
         }
         return;
     }
-    stop(F("STOPP"));
-    motion.id = id;
+    stopAll(F("STOPP"));
+    current = Motion{};
+    current.id = id;
     if (mode == 2 && (positions[slot].reference != static_cast<unsigned long>(signature) ||
                       positions[slot].manualReference != manualReference)) {
-        status = F("REFERENZ_FEHLT");
+        current.status = F("REFERENZ_FEHLT");
         return;
     }
-    motion.slot = slot;
-    motion.seekDirection = seek;
-    motion.invert = invert;
-    motion.targetRate = rate;
-    motion.riseMs = riseMs;
-    motion.fallMs = fallMs;
-    motion.braking = false;
-    motion.remaining = span;
-    motion.switchSince = 0;
-    motion.ref = ref;
-    motion.minSwitch = minSwitch;
-    motion.maxSwitch = maxSwitch;
-    motion.minimum = minimum;
-    motion.maximum = maximum;
-    motion.signature = signature;
-    motion.home = mode == 1;
-    motion.backingOff = motion.home && active(ref);
-    if (motion.home) {
+    current.slot = slot;
+    current.seekDirection = seek;
+    current.invert = invert;
+    current.targetRate = rate;
+    current.fineRate = rate / 5 < 1 ? 1 : rate / 5;
+    current.span = span;
+    current.riseMs = riseMs;
+    current.fallMs = fallMs;
+    current.braking = false;
+    current.remaining = span;
+    current.switchSince = 0;
+    current.ref = ref;
+    current.minSwitch = minSwitch;
+    current.maxSwitch = maxSwitch;
+    current.minimum = minimum;
+    current.maximum = maximum;
+    current.signature = signature;
+    current.home = mode == 1;
+    current.homeComplete = false;
+    current.homePhase = current.home && active(ref) ? HomeInitialBackoff : HomeFastSeek;
+    if (current.home) {
         positions[slot].reference = 0;
         positions[slot].manualReference = false;
     }
+    current.deadline = millis() + LeaseMs;
+    setDirection(current, current.home && current.homePhase == HomeInitialBackoff ? -seek :
+                 (current.home ? seek : direction));
+    current.status = F("FAEHRT");
+}
+
+void activateJobAxis(Motion& motion) {
+    motion.pending = false;
     motion.deadline = millis() + LeaseMs;
-    setDirection(motion.home ? (motion.backingOff ? -seek : seek) : direction);
-    status = F("FAEHRT");
+    if (motion.home) {
+        motion.homePhase = active(motion.ref) ? HomeInitialBackoff : HomeFastSeek;
+        setDirection(motion, motion.homePhase == HomeInitialBackoff ? -motion.seekDirection : motion.seekDirection);
+    } else {
+        const long delta = motion.target - positions[motion.slot].steps;
+        if (!delta) {
+            motion.homeComplete = true;
+            motion.status = F("POSITION_OK");
+            return;
+        }
+        setDirection(motion, delta < 0 ? -1 : 1);
+    }
+    motion.status = F("FAEHRT");
+}
+
+void keepJob(unsigned long id) {
+    if (!homeJob.running || homeJob.id != id) return;
+    for (Motion& motion : motions) {
+        if (motion.jobMember && motion.direction) motion.deadline = millis() + LeaseMs;
+    }
+}
+
+void startHomeAll(const long* args, bool positioning = false) {
+    const unsigned long id = args[0];
+    if (id == 0) {
+        homeJob.status = F("PARAMETER");
+        return;
+    }
+    if (homeJob.id == id) {
+        keepJob(id);
+        return;
+    }
+    if (homeJob.running) {
+        for (Motion& motion : motions) {
+            if (motion.jobMember && motion.id == homeJob.id && motion.direction) {
+                stop(motion, F("JOB_ABBRUCH"));
+            }
+            if (motion.jobMember && motion.id == homeJob.id) {
+                positions[motion.slot].reference = 0;
+                positions[motion.slot].manualReference = false;
+                if (motion.homeComplete) motion.status = F("JOB_ABBRUCH");
+            }
+        }
+        homeJob.running = false;
+        homeJob.id = id;
+        homeJob.blockedSlot = -1;
+        homeJob.status = F("BUSY");
+        return;
+    }
+    homeJob.id = id;
+    homeJob.blockedSlot = -1;
+    if (anyMotionActive()) {
+        homeJob.status = F("BUSY");
+        return;
+    }
+
+    bool used[AxisCount] = {};
+    const uint8_t fields = positioning ? 15 : 12;
+    for (uint8_t index = 0; index < 4; ++index) {
+        const long* axis = args + 1 + index * fields;
+        const long slot = axis[0], invert = axis[1], rate = axis[2], fineRate = axis[3];
+        const long span = axis[4], ref = axis[5], minSwitch = axis[6], maxSwitch = axis[7];
+        const long signature = axis[8], seek = axis[9], riseMs = axis[10], fallMs = axis[11];
+        if (slot < 0 || slot >= AxisCount || used[slot] || invert < 0 || invert > 1 ||
+            rate < 1 || rate > MaxJogRate || fineRate < 1 || fineRate > rate ||
+            span < 1 || span > TravelLimit || ref < -9 || ref > 9 || ref == 0 ||
+            minSwitch < -9 || minSwitch > 9 || maxSwitch < -9 || maxSwitch > 9 ||
+            signature <= 0 || (seek != -1 && seek != 1) ||
+            riseMs < 0 || riseMs > MaxRampMs || fallMs < 0 || fallMs > MaxRampMs) {
+            homeJob.status = F("PARAMETER");
+            return;
+        }
+        if (!driverEnabled(driveMode, slot)) {
+            homeJob.status = driveMode == DrivesOff ? F("ANTRIEBE_AUS") : F("STELLER_5_AUS");
+            return;
+        }
+        if (positioning && (axis[13] < -span || axis[14] > span || axis[13] >= axis[14] ||
+                           axis[12] < axis[13] || axis[12] > axis[14] ||
+                           labs(axis[12] - positions[slot].steps) > span ||
+                           positions[slot].reference != static_cast<unsigned long>(signature) ||
+                           positions[slot].manualReference)) {
+            homeJob.status = F("ZIEL_ODER_REFERENZ");
+            return;
+        }
+        used[slot] = true;
+    }
+
+    homeJob.running = true;
+    homeJob.firstStage = !positioning;
+    homeJob.status = positioning ? F("POSITION") : F("HOME_A4");
+    for (uint8_t index = 0; index < 4; ++index) {
+        const long* axis = args + 1 + index * fields;
+        const uint8_t slot = axis[0];
+        Motion& motion = motions[slot];
+        motion = Motion{};
+        motion.id = id;
+        motion.slot = slot;
+        motion.invert = axis[1];
+        motion.targetRate = axis[2];
+        motion.fineRate = axis[3];
+        motion.remaining = axis[4];
+        motion.span = axis[4];
+        motion.ref = axis[5];
+        motion.minSwitch = axis[6];
+        motion.maxSwitch = axis[7];
+        motion.signature = axis[8];
+        motion.seekDirection = axis[9];
+        motion.riseMs = axis[10];
+        motion.fallMs = axis[11];
+        motion.home = !positioning;
+        motion.jobMember = true;
+        motion.pending = true;
+        if (positioning) {
+            motion.target = axis[12];
+            motion.minimum = axis[13];
+            motion.maximum = axis[14];
+        } else {
+            positions[slot].reference = 0;
+            positions[slot].manualReference = false;
+        }
+        if (positioning || index == 0) activateJobAxis(motion);
+    }
+}
+
+void updateHomeJob() {
+    if (!homeJob.running) return;
+    bool allComplete = true;
+    const __FlashStringHelper* failure = nullptr;
+    for (const Motion& motion : motions) {
+        if (!motion.jobMember || motion.id != homeJob.id) continue;
+        if (motion.pending) continue;
+        if (motion.direction) {
+            allComplete = false;
+        } else if (!motion.homeComplete && failure == nullptr) {
+            failure = motion.status;
+            if (motion.blockedSwitch) {
+                homeJob.blockedSlot = motion.slot;
+                homeJob.blockedSwitch = motion.blockedSwitch;
+            }
+        }
+    }
+    if (failure != nullptr) {
+        for (Motion& motion : motions) {
+            if (motion.jobMember && motion.id == homeJob.id) {
+                positions[motion.slot].reference = 0;
+                positions[motion.slot].manualReference = false;
+                motion.pending = false;
+                if (motion.direction || motion.homeComplete) {
+                    stop(motion, F("JOB_ABBRUCH"));
+                }
+            }
+        }
+        homeJob.running = false;
+        homeJob.status = failure;
+    } else if (allComplete && homeJob.firstStage) {
+        homeJob.firstStage = false;
+        homeJob.status = F("HOME_A1_A3");
+        for (Motion& motion : motions) {
+            if (motion.jobMember && motion.id == homeJob.id && motion.pending) activateJobAxis(motion);
+        }
+    } else if (allComplete) {
+        homeJob.running = false;
+        homeJob.status = F("DONE");
+    }
 }
 
 void view(uint8_t slot, char version) {
+    Motion& motion = motions[slot];
     Serial.print(F("RC2_VIEW/"));
     Serial.write(version);
     Serial.write(' ');
@@ -218,7 +437,7 @@ void view(uint8_t slot, char version) {
     Serial.write(' ');
     Serial.print(positions[slot].reference);
     Serial.write(' ');
-    Serial.print(status ? status : F("ANTRIEBE_AUS"));
+    Serial.print(motion.status ? motion.status : F("ANTRIEBE_AUS"));
     Serial.write(' ');
     for (uint8_t i = 0; i < 9; ++i) Serial.write(digitalRead(EndstopPins[i]) ? '1' : '0');
     Serial.write(' ');
@@ -227,85 +446,152 @@ void view(uint8_t slot, char version) {
         Serial.write(' ');
         Serial.write(version >= '3' ? '0' + driveMode : (driveMode == DrivesOff ? '0' : '1'));
     }
-    if (version == '8' && !motion.direction) printMeasurements();
+    if (version == '9' || version == 'A') {
+        Serial.write(' ');
+        Serial.print(homeJob.id);
+        Serial.write(' ');
+        Serial.print(homeJob.status ? homeJob.status : F("IDLE"));
+        if (version == 'A' && homeJob.blockedSlot >= 0) {
+            Serial.write(':');
+            Serial.print(static_cast<int>(homeJob.blockedSlot));
+            Serial.write(':');
+            Serial.print(static_cast<int>(homeJob.blockedSwitch));
+        }
+    }
+    if (version == 'A' && !manualMotionActive()) {
+        for (const Position& position : positions) {
+            Serial.write(' ');
+            Serial.print(position.steps);
+            Serial.write(' ');
+            Serial.print(position.reference);
+        }
+    }
+    if (version >= '8' && !manualMotionActive()) printMeasurements();
     Serial.println();
 }
 }  // namespace
 
 void setupManual() {
-    for (const Driver& driver : Drivers) {
+    homeJob.status = F("IDLE");
+    for (uint8_t slot = 0; slot < AxisCount; ++slot) {
+        const Driver& driver = Drivers[slot];
         digitalWrite(driver.enable, HIGH);
         pinMode(driver.enable, OUTPUT);
         digitalWrite(driver.step, LOW);
         pinMode(driver.step, OUTPUT);
         digitalWrite(driver.direction, LOW);
         pinMode(driver.direction, OUTPUT);
+        motions[slot].status = F("ANTRIEBE_AUS");
     }
 }
 
 void updateMotion() {
-    if (!motion.direction) return;
-    if (static_cast<long>(millis() - motion.deadline) >= 0) {
-        stop(F("ZEITUEBERWACHUNG"));
-        return;
-    }
-    Position& position = positions[motion.slot];
-    const bool referenceActive = active(motion.ref);
-    if (motion.home && motion.backingOff && !referenceActive) {
-        motion.backingOff = false;
-        setDirection(motion.seekDirection);
-        return;
-    }
-    if (motion.home && !motion.backingOff && referenceActive) {
+    for (Motion& motion : motions) {
+        if (!motion.direction) continue;
+        if (static_cast<long>(millis() - motion.deadline) >= 0) {
+            stop(motion, F("ZEITUEBERWACHUNG"));
+            continue;
+        }
+        Position& position = positions[motion.slot];
+        if (motion.jobMember && !motion.home && position.steps == motion.target) {
+            motion.homeComplete = true;
+            stop(motion, F("POSITION_OK"));
+            continue;
+        }
+        const bool referenceActive = active(motion.ref);
         const unsigned long now = millis();
-        if (motion.switchSince == 0) motion.switchSince = now | 1UL;
-        if (static_cast<long>(now - motion.switchSince) < 5) return;
-        position.steps = 0;
-        position.reference = motion.signature;
-        stop(F("REFERENZ_OK"));
-        return;
+
+        if (motion.home && (motion.homePhase == HomeInitialBackoff || motion.homePhase == HomeRelease)) {
+            if (referenceActive) {
+                motion.switchSince = 0;
+            } else {
+                if (motion.switchSince == 0) motion.switchSince = now | 1UL;
+                if (static_cast<long>(now - motion.switchSince) >= 5) {
+                    motion.switchSince = 0;
+                    motion.remaining = motion.span;
+                    if (motion.homePhase == HomeInitialBackoff) {
+                        motion.homePhase = HomeFastSeek;
+                        motion.status = F("FAEHRT");
+                    } else {
+                        motion.homePhase = HomeFineSeek;
+                        motion.targetRate = motion.fineRate;
+                        motion.status = F("REFERENZ_FEIN");
+                    }
+                    setDirection(motion, motion.seekDirection);
+                }
+                continue;
+            }
+        }
+
+        if (motion.home && (motion.homePhase == HomeFastSeek || motion.homePhase == HomeFineSeek) &&
+            referenceActive) {
+            if (motion.switchSince == 0) motion.switchSince = now | 1UL;
+            if (static_cast<long>(now - motion.switchSince) < 5) continue;
+            motion.switchSince = 0;
+            if (motion.homePhase == HomeFastSeek) {
+                motion.homePhase = HomeRelease;
+                motion.remaining = motion.span;
+                motion.status = F("FREIFAHREN");
+                setDirection(motion, -motion.seekDirection);
+            } else {
+                position.steps = 0;
+                position.reference = motion.signature;
+                motion.homeComplete = true;
+                stop(motion, F("REFERENZ_OK"));
+            }
+            continue;
+        }
+        motion.switchSince = 0;
+        const int8_t limitSwitch = motion.direction < 0 ? motion.minSwitch : motion.maxSwitch;
+        // A shared reference/limit input must have the same sample in both checks.
+        const bool limitActive = limitSwitch == motion.ref ? referenceActive : active(limitSwitch);
+        if (limitActive ||
+            (!motion.home && motion.direction == motion.seekDirection && referenceActive)) {
+            motion.blockedSwitch = limitActive ? limitSwitch : motion.ref;
+            stop(motion, F("ENDSCHALTER"));
+            continue;
+        }
+        const long next = position.steps + motion.direction;
+        if (!motion.home && ((motion.direction < 0 && next < motion.minimum) ||
+                            (motion.direction > 0 && next > motion.maximum))) {
+            stop(motion, F("SOFTWAREGRENZE"));
+            continue;
+        }
+        if (motion.remaining == 0 || next < -2 * TravelLimit || next > 2 * TravelLimit) {
+            stop(motion, F("MESSWEG"));
+            continue;
+        }
+        long distance = motion.remaining;
+        if (!motion.home) {
+            const long toLimit = motion.direction > 0
+                ? motion.maximum - position.steps : position.steps - motion.minimum;
+            if (toLimit < distance) distance = toLimit;
+            if (motion.jobMember) {
+                const long toTarget = labs(motion.target - position.steps);
+                if (toTarget < distance) distance = toTarget;
+            }
+        }
+        if (!updateRamp(motion, distance) || micros() - motion.lastStep < motion.interval) continue;
+        const Driver& driver = Drivers[motion.slot];
+        motion.lastStep = micros();
+        digitalWrite(driver.step, HIGH);
+        delayMicroseconds(5);
+        digitalWrite(driver.step, LOW);
+        position.steps = next;
+        --motion.remaining;
     }
-    motion.switchSince = 0;
-    if ((motion.direction < 0 && active(motion.minSwitch)) ||
-        (motion.direction > 0 && active(motion.maxSwitch)) ||
-        (!motion.home && motion.direction == motion.seekDirection && referenceActive)) {
-        stop(F("ENDSCHALTER"));
-        return;
-    }
-    const long next = position.steps + motion.direction;
-    if (!motion.home && ((motion.direction < 0 && next < motion.minimum) ||
-                        (motion.direction > 0 && next > motion.maximum))) {
-        stop(F("SOFTWAREGRENZE"));
-        return;
-    }
-    if (motion.remaining == 0 || next < -2 * TravelLimit || next > 2 * TravelLimit) {
-        stop(F("MESSWEG"));
-        return;
-    }
-    long distance = motion.remaining;
-    if (!motion.home) {
-        const long toLimit = motion.direction > 0 ? motion.maximum - position.steps : position.steps - motion.minimum;
-        if (toLimit < distance) distance = toLimit;
-    }
-    if (!updateRamp(distance) || micros() - motion.lastStep < motion.interval) return;
-    const Driver& driver = Drivers[motion.slot];
-    motion.lastStep = micros();
-    digitalWrite(driver.step, HIGH);
-    delayMicroseconds(5);
-    digitalWrite(driver.step, LOW);
-    position.steps = next;
-    --motion.remaining;
+    updateHomeJob();
 }
 
 bool manualMotionActive() {
-    return motion.direction != 0;
+    return anyMotionActive();
 }
 
 bool handleManual(char* line) {
     if (strncmp(line, "RC2_", 4) != 0 || strchr(line, '?')) return false;
     const char* command = strtok(line, " ");
     if (strcmp(command, "RC2_STOP") == 0) {
-        stop(F("STOPP"));
+        stopAll(F("STOPP"));
     } else if (strcmp(command, "RC2_EN") == 0) {
         long args[1];
         if (readArguments(args, 1) && args[0] >= DrivesOff && args[0] <= AllDrives) {
@@ -319,31 +605,48 @@ bool handleManual(char* line) {
         if (readArguments(args, 3) && args[2] != 0) setZero(args[0], args[1], args[2]);
     } else if (strcmp(command, "RC2_BRAKE") == 0) {
         long args[1];
-        if (readArguments(args, 1) && motion.direction && !motion.home &&
-            motion.id == static_cast<unsigned long>(args[0])) {
-            if (motion.fallMs) {
-                motion.braking = true;
-                motion.deadline = millis() + LeaseMs;
-                status = F("BREMST");
-            } else {
-                stop(F("STOPP"));
+        if (readArguments(args, 1)) {
+            for (Motion& motion : motions) {
+                if (!motion.direction || motion.home || motion.id != static_cast<unsigned long>(args[0])) continue;
+                if (motion.fallMs) {
+                    motion.braking = true;
+                    motion.deadline = millis() + LeaseMs;
+                    motion.status = F("BREMST");
+                } else {
+                    stop(motion, F("STOPP"));
+                }
+                break;
             }
         }
     } else if (strcmp(command, "RC2_RAMP") == 0) {
         long args[16];
         if (readArguments(args, 16)) startMotion(args, args[14], args[15]);
-        else stop(F("PARAMETER"));
+        else stopAll(F("PARAMETER"));
     } else if (strcmp(command, "RC2_RUN") == 0) {
         long args[14];
         if (readArguments(args, 14)) {
             startMotion(args);
         } else {
-            stop(F("PARAMETER"));
+            stopAll(F("PARAMETER"));
+        }
+    } else if (strcmp(command, "RC2_HOMESTAGED") == 0) {
+        long args[49];
+        if (readArguments(args, 49)) startHomeAll(args);
+    } else if (strcmp(command, "RC2_KEEP") == 0) {
+        long args[1];
+        if (readArguments(args, 1)) keepJob(args[0]);
+    } else if (strcmp(command, "RC2_MOVEALL") == 0) {
+        long args[61];
+        if (readArguments(args, 61)) startHomeAll(args, true);
+        else {
+            stopAll(F("PARAMETER"));
+            homeJob.status = F("PARAMETER");
         }
     } else if (strcmp(command, "RC2_VIEW") == 0 || strcmp(command, "RC2_VIEW2") == 0 ||
                strcmp(command, "RC2_VIEW3") == 0 || strcmp(command, "RC2_VIEW4") == 0 ||
                strcmp(command, "RC2_VIEW5") == 0 || strcmp(command, "RC2_VIEW6") == 0 ||
-               strcmp(command, "RC2_VIEW7") == 0 || strcmp(command, "RC2_VIEW8") == 0) {
+               strcmp(command, "RC2_VIEW7") == 0 || strcmp(command, "RC2_VIEW8") == 0 ||
+               strcmp(command, "RC2_VIEW9") == 0 || strcmp(command, "RC2_VIEWA") == 0) {
         long args[1];
         const char version = command[8] ? command[8] : '1';
         if (readArguments(args, 1) && args[0] >= 0 && args[0] < AxisCount) view(args[0], version);

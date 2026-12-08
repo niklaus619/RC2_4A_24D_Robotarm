@@ -2,7 +2,6 @@
 
 import json
 from math import isfinite
-import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -29,7 +28,7 @@ MAX_RAMP_MS = 5000
 
 
 def profile_path() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".config") / "RC2_4A" / "achsen.json"
+    return Path(__file__).resolve().parent.parent / "Axis" / "achsen.json"
 
 
 def blank_profile() -> dict[str, dict[str, str]]:
@@ -118,7 +117,7 @@ def validate_profile(profile: dict[str, dict[str, str]]) -> None:
 
 def load_profile(path: Path) -> dict[str, dict[str, str]]:
     try:
-        profile = json.loads(path.read_text(encoding="utf-8"))
+        profile = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return blank_profile()
     if not isinstance(profile, dict) or set(profile) != set(AXES) or any(

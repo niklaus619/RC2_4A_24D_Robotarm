@@ -1,16 +1,21 @@
 """Startdatei der RC2_4A-Bedienoberfläche."""
 
+from collections import deque
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
+from time import monotonic
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from achs_ib import AchsInbetriebnahme
-from inform_job import load_job
-from manuell import Handbetrieb
+from achsprofil import load_profile, profile_path
+from home_all import JOB_ACTIVE, home_all_arguments, required_fifth, teach_references
+from inform_job import InformJob, append_cube_waypoint, load_job
+from manuell import Handbetrieb, job_fault_text
 from manuell_link import ManualLink, Snapshot
+from teach_betrieb import TeachBetrieb
 
 try:
     from serial.tools.list_ports import comports
@@ -33,8 +38,17 @@ class Bedienung:
         self.stop: Event | None = None
         self.axis_dialog: AchsInbetriebnahme | None = None
         self.manual_dialog: Handbetrieb | None = None
+        self.teach_dialog: TeachBetrieb | None = None
         self.manual_link: ManualLink | None = None
         self.snapshot: Snapshot | None = None
+        self.snapshot_at = 0.0
+        self.current_job: InformJob | None = None
+        self.active_job_id: int | None = None
+        self.job_name = ""
+        self.job_profile = {}
+        self.job_targets: deque[tuple[int, ...]] = deque()
+        self.job_stopping = False
+        self.job_lease_timer = None
         self.input_bits = ""
         root.title("RC2_4A · Bedienoberfläche")
         root.geometry("920x640")
@@ -47,6 +61,8 @@ class Bedienung:
         self.supply_voltage = tk.StringVar(value="Versorgungsspannung — V")
         self.job_summary = tk.StringVar(value="Keine INFORM-Datei geladen")
         self.job_path = tk.StringVar()
+        self.job_execution_status = tk.StringVar(value="INFORM-Datei laden, um einen Job auszuführen.")
+        self.home_status = tk.StringVar(value="Home All referenziert A4, danach A1–A3.")
 
         layout = ttk.Frame(root, padding=20)
         layout.pack(fill="both", expand=True)
@@ -75,18 +91,20 @@ class Bedienung:
         )
         connection.columnconfigure(1, weight=1)
         self.ports.bind("<<ComboboxSelected>>", lambda _event: self.update_controls())
-        ttk.Button(connection, text="Einstellungen …", command=self.open_axis_dialog).grid(
-            row=2, column=5, sticky="e", padx=(10, 0), pady=(8, 0)
-        )
-        ttk.Button(connection, text="Handbetrieb …", command=self.open_manual_dialog).grid(
-            row=0, column=5, sticky="e", padx=(10, 0)
-        )
+        modes = ttk.Frame(connection)
+        modes.grid(row=4, column=0, columnspan=5, sticky="e", pady=(8, 0))
+        self.settings_button = ttk.Button(modes, text="Einstellungen …", command=self.open_axis_dialog)
+        self.manual_button = ttk.Button(modes, text="Handbetrieb …", command=self.open_manual_dialog)
+        self.teach_button = ttk.Button(modes, text="Teach-Betrieb …", command=self.open_teach_dialog)
+        for button in (self.settings_button, self.manual_button, self.teach_button):
+            button.pack(side="left", padx=(8, 0))
 
-        jobs = ttk.LabelFrame(layout, text="INFORM-Job · Lokale Vorschau", padding=12)
+        jobs = ttk.LabelFrame(layout, text="RC2-Job · Vorschau und Ausführung", padding=12)
         jobs.pack(fill="both", expand=True)
         header = ttk.Frame(jobs)
         header.pack(fill="x")
-        ttk.Button(header, text="INFORM-Datei laden …", command=self.open_job).pack(side="right")
+        self.load_job_button = ttk.Button(header, text="INFORM-Datei laden …", command=self.open_job)
+        self.load_job_button.pack(side="right")
         ttk.Label(header, textvariable=self.job_summary, font=("Segoe UI", 10, "bold")).pack(side="left")
         ttk.Label(jobs, textvariable=self.job_path).pack(fill="x", pady=(4, 8))
         self.preview = ScrolledText(jobs, wrap="none", height=12, padx=10, pady=8, font="TkFixedFont")
@@ -94,6 +112,13 @@ class Bedienung:
         scrollbar.pack(side="bottom", fill="x")
         self.preview.configure(state="disabled", xscrollcommand=scrollbar.set)
         self.preview.pack(fill="both", expand=True)
+        actions = ttk.Frame(jobs)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Label(jobs, textvariable=self.job_execution_status, wraplength=580).pack(anchor="w", pady=(4, 0))
+        self.run_job_button = ttk.Button(actions, text="RC2-Job ausführen", command=self.execute_job, state="disabled")
+        self.run_job_button.pack(side="right")
+        self.stop_job_button = ttk.Button(actions, text="Job stoppen", command=self.stop_job, state="disabled")
+        self.stop_job_button.pack(side="right", padx=(0, 8))
 
         self.refresh_ports()
         root.after(80, self.poll_connection)
@@ -123,6 +148,7 @@ class Bedienung:
         self.refresh_button.configure(state="normal" if available and not busy else "disabled")
         self.connect_button.configure(state="normal" if self.port.get() and not busy else "disabled")
         self.disconnect_button.configure(state="normal" if busy and not self.stop.is_set() else "disabled")
+        self.update_job_controls()
 
     def connect(self):
         device = self.port.get()
@@ -133,6 +159,8 @@ class Bedienung:
         self.manual_link = None if factory else ManualLink()
         if self.manual_dialog is not None:
             self.manual_dialog.set_link(self.manual_link)
+        if self.teach_dialog is not None:
+            self.teach_dialog.set_link(self.manual_link)
         self.connection_status.set(f"Prüfe {device} …")
         self.update_controls()
         Thread(
@@ -167,15 +195,27 @@ class Bedienung:
                 if kind == "inputs":
                     self.show_inputs(detail)
                 elif kind == "snapshot":
+                    if self.snapshot is None and not detail.supports_jobs:
+                        self.job_execution_status.set("Für Home All und Cube1 die RC2-Firmware aktualisieren.")
                     self.snapshot = detail
+                    self.snapshot_at = monotonic()
+                    self.handle_job_snapshot(detail)
                     voltage_mv = detail.measurements.voltage_mv if detail.measurements is not None else None
                     voltage = "—" if voltage_mv is None else f"{voltage_mv / 1000:.2f}".replace(".", ",")
                     self.supply_voltage.set(f"Versorgungsspannung {voltage} V")
                     self.show_inputs(detail.inputs)
                     if self.manual_dialog is not None:
                         self.manual_dialog.show(detail)
+                    if self.teach_dialog is not None:
+                        self.teach_dialog.show(detail)
+                elif kind == "motion_interrupted":
+                    if self.active_job_id is not None:
+                        self.finish_job(f"{self.job_name} abgebrochen. {detail}")
+                    if self.teach_dialog is not None:
+                        self.teach_dialog.stop_motion()
                 else:
                     self.connection_status.set(detail)
+        self.update_job_controls()
         self.root.after(80, self.poll_connection)
 
     def show_inputs(self, bits: str):
@@ -184,8 +224,12 @@ class Bedienung:
             self.axis_dialog.show_inputs(bits)
 
     def open_axis_dialog(self):
+        if self.active_job_id is not None:
+            return
         if self.manual_dialog is not None:
             self.close_manual_dialog()
+        if self.teach_dialog is not None:
+            self.close_teach_dialog()
         if self.axis_dialog is None:
             self.axis_dialog = AchsInbetriebnahme(self.root, self.close_axis_dialog)
             self.axis_dialog.show_inputs(self.input_bits)
@@ -196,30 +240,68 @@ class Bedienung:
         self.axis_dialog = None
 
     def open_manual_dialog(self):
+        if self.active_job_id is not None:
+            return
         if self.axis_dialog is not None:
             self.axis_dialog.window.lift()
             return
+        if self.teach_dialog is not None:
+            self.close_teach_dialog()
         if self.manual_dialog is None:
-            self.manual_dialog = Handbetrieb(self.root, self.close_manual_dialog, self.manual_link, self.snapshot)
+            self.manual_dialog = Handbetrieb(self.root, self.close_manual_dialog, self.manual_link, self.snapshot,
+                                             home_all=self.start_home_all, stop_home=self.stop_job,
+                                             home_status=self.home_status)
         self.manual_dialog.window.lift()
 
     def close_manual_dialog(self):
         self.manual_dialog.stop_motion()
         self.manual_dialog.window.destroy()
         self.manual_dialog = None
+        self.snapshot_at = 0.0
+
+    def open_teach_dialog(self):
+        if self.active_job_id is not None:
+            return
+        if self.axis_dialog is not None:
+            self.axis_dialog.window.lift()
+            return
+        if self.manual_dialog is not None:
+            self.close_manual_dialog()
+        if self.teach_dialog is None:
+            self.teach_dialog = TeachBetrieb(self.root, self.close_teach_dialog, self.manual_link, None,
+                                            self.current_job, self.open_job, self.save_teach_point)
+        self.teach_dialog.window.lift()
+        self.update_job_controls()
+
+    def close_teach_dialog(self):
+        self.teach_dialog.stop_motion()
+        self.teach_dialog.window.destroy()
+        self.teach_dialog = None
+        self.snapshot_at = 0.0
 
     def clear_manual_connection(self):
         if self.manual_link is not None:
             self.manual_link.stop()
+        if self.active_job_id is not None:
+            self.set_job_status("Verbindung beendet. Fahrfreigabe wird gestoppt.")
+            self.active_job_id = None
+        self.cancel_job_lease()
+        self.job_targets.clear()
+        self.job_stopping = False
         self.manual_link = None
         self.snapshot = None
         self.supply_voltage.set("Versorgungsspannung — V")
         if self.manual_dialog is not None:
+            self.manual_dialog.set_home_running(False)
             self.manual_dialog.set_link(None)
+        if self.teach_dialog is not None:
+            self.teach_dialog.set_link(None)
 
-    def open_job(self):
+    def open_job(self, parent=None):
+        if self.active_job_id is not None:
+            return
         selected = filedialog.askopenfilename(
-            parent=self.root,
+            parent=parent or self.root,
             title="INFORM-Job öffnen",
             filetypes=[("INFORM-Job", "*.jbi *.JBI *.inform"), ("Alle Dateien", "*")],
         )
@@ -228,15 +310,197 @@ class Bedienung:
         try:
             job = load_job(Path(selected))
         except (OSError, ValueError) as error:
-            messagebox.showerror("INFORM-Datei konnte nicht geladen werden", str(error), parent=self.root)
+            messagebox.showerror("INFORM-Datei konnte nicht geladen werden", str(error), parent=parent or self.root)
             return
+        self.show_job(job)
+
+    def show_job(self, job: InformJob):
         self.job_summary.set(f"{job.name}  ·  {job.positions} Positionen  ·  {job.instructions} Anweisungen")
         self.job_path.set(str(job.path))
+        self.current_job = job
+        self.job_execution_status.set(
+            f"{len(job.waypoints)} Teach-Punkte gespeichert." if job.waypoints else
+            "Cube1 geladen. Teach-Punkte im Teach-Betrieb aufnehmen." if job.home_all else
+            "Nur Vorschau: keine ausführbare RC2-Anweisung erkannt."
+        )
         self.preview.configure(state="normal")
         self.preview.delete("1.0", "end")
         self.preview.insert("1.0", job.text)
         self.preview.configure(state="disabled")
         self.preview.see("1.0")
+        if self.teach_dialog is not None:
+            self.teach_dialog.update_job(job)
+        self.update_job_controls()
+
+    def update_job_controls(self):
+        idle = self.active_job_id is None
+        for button in (self.manual_button, self.settings_button, self.load_job_button, self.teach_button):
+            button.configure(state="normal" if idle else "disabled")
+        ready = self.job_ready()
+        cube = self.current_job is not None and self.current_job.home_all
+        if self.manual_dialog is not None:
+            self.manual_dialog.set_home_running(not idle and self.job_name == "Home All")
+        self.run_job_button.configure(state="normal" if ready and cube and self.current_job.waypoints else "disabled")
+        self.stop_job_button.configure(state="disabled" if idle or self.job_stopping else "normal")
+
+    def job_ready(self, manual: Handbetrieb | None = None):
+        state = self.snapshot
+        return (
+            self.active_job_id is None and self.manual_link is not None and
+            self.axis_dialog is None and self.manual_dialog is manual and self.teach_dialog is None and
+            (manual is None or (not manual.held and manual.reference_request is None and
+                               manual.brake_request is None and manual.drive_pending is None)) and
+            self.stop is not None and not self.stop.is_set() and state is not None and
+            state.supports_jobs and state.drives_enabled is True and state.safe_drive_group and
+            state.pose is not None and state.job_status not in JOB_ACTIVE and monotonic() - self.snapshot_at < .4
+        )
+
+    def save_teach_point(self, job, profile, pose):
+        if self.teach_dialog is None or job is not self.current_job or job is None or not job.home_all:
+            return
+        try:
+            saved = append_cube_waypoint(job, pose, teach_references(profile))
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Teach-Punkt konnte nicht gespeichert werden", str(error),
+                                 parent=self.teach_dialog.window)
+            return
+        self.show_job(saved)
+
+    def start_home_all(self):
+        manual = self.manual_dialog
+        if manual is None:
+            return
+        state = self.snapshot
+        if self.active_job_id is not None:
+            return
+        if self.manual_link is None or state is None:
+            self.home_status.set("Für Home All zuerst mit der RC2_4A-Firmware verbinden.")
+        elif not state.supports_jobs:
+            self.home_status.set("Für Home All die RC2-Firmware aktualisieren.")
+        elif not state.drives_enabled:
+            self.home_status.set("Für Home All zuerst Antriebe ein wählen.")
+        elif not self.job_ready(manual):
+            self.home_status.set("Auf den Stillstand und eine aktuelle Statusmeldung warten.")
+        else:
+            self.start_job("Home All", manual=manual)
+
+    def execute_job(self):
+        if self.current_job is not None and self.current_job.waypoints:
+            self.start_job(self.current_job.name, self.current_job)
+
+    def start_job(self, name: str, job: InformJob | None = None, *, manual: Handbetrieb | None = None):
+        if not self.job_ready(manual):
+            return
+        link = self.manual_link
+        parent = manual.window if manual is not None else self.root
+        status = self.home_status if manual is not None else self.job_execution_status
+        try:
+            profile = load_profile(profile_path())
+            arguments = home_all_arguments(profile)
+            targets = deque()
+            if job is not None:
+                if job.references != teach_references(profile):
+                    raise ValueError("Die Teach-Punkte gehören zu einem anderen Achsprofil.")
+                targets.extend(home_all_arguments(profile, pose) for pose in job.waypoints)
+        except (OSError, ValueError, OverflowError) as error:
+            messagebox.showerror(f"{name} kann nicht ausgeführt werden", str(error), parent=parent)
+            return
+        if required_fifth(arguments) and not self.snapshot.fifth_enabled:
+            status.set("Steller 5 im Handbetrieb freigeben.")
+            return
+        followup = f" Anschliessend werden {len(targets)} Teach-Punkte angefahren." if targets else ""
+        confirmed = messagebox.askyesno(
+            f"{name} starten",
+            "A4 referenziert zuerst, danach A1–A3 gleichzeitig. Jede Achse tastet ihren Schalter zweimal an."
+            f"{followup}\n\n"
+            "Arbeitsbereich räumen, Achsen sichern und den unabhängigen Not-Aus prüfen. "
+            "Soll der Job jetzt starten?",
+            parent=parent,
+        )
+        if not confirmed or link is not self.manual_link or not self.job_ready(manual):
+            return
+        try:
+            self.active_job_id = link.start_job(arguments)
+        except RuntimeError as error:
+            status.set(str(error))
+            return
+        self.job_targets = targets
+        self.job_name = name
+        self.job_profile = profile
+        self.job_stopping = False
+        self.set_job_status(f"{name} startet die Referenzfahrt.")
+        self.renew_job_lease()
+        self.update_job_controls()
+
+    def renew_job_lease(self):
+        self.job_lease_timer = None
+        if self.active_job_id is None:
+            return
+        if self.manual_link is None or not self.manual_link.renew():
+            self.finish_job(f"{self.job_name} abgebrochen. Fahrfreigabe abgelaufen.")
+            return
+        self.job_lease_timer = self.root.after(60, self.renew_job_lease)
+
+    def cancel_job_lease(self):
+        if self.job_lease_timer is not None:
+            self.root.after_cancel(self.job_lease_timer)
+            self.job_lease_timer = None
+
+    def stop_job(self):
+        if self.active_job_id is None or self.manual_link is None or self.job_stopping:
+            return
+        self.cancel_job_lease()
+        self.manual_link.stop()
+        self.job_stopping = True
+        self.job_targets.clear()
+        self.set_job_status("Stopp angefordert …")
+        self.update_job_controls()
+
+    def handle_job_snapshot(self, snapshot: Snapshot):
+        if self.active_job_id is None:
+            return
+        if snapshot.job_id != self.active_job_id:
+            if snapshot.request_id == self.active_job_id:
+                self.finish_job(f"{self.job_name} abgebrochen. Steuerung hat den Start nicht bestätigt.")
+            elif self.job_stopping and snapshot.request_id is None and snapshot.pose is not None:
+                self.finish_job(f"{self.job_name} gestoppt.")
+            return
+        phase = snapshot.job_status
+        if phase in JOB_ACTIVE:
+            if not self.job_stopping:
+                description = {"HOME_A4": "A4 referenziert", "HOME_A1_A3": "A1–A3 referenzieren",
+                               "POSITION": "Teach-Punkt wird angefahren"}[phase]
+                self.set_job_status(f"{self.job_name} · {description}.")
+            return
+        if self.job_stopping or phase == "STOP":
+            self.finish_job(f"{self.job_name} gestoppt.")
+        elif phase == "DONE" and self.job_targets:
+            try:
+                self.active_job_id = self.manual_link.start_job(self.job_targets.popleft(), positioning=True)
+            except RuntimeError as error:
+                self.finish_job(f"{self.job_name} abgebrochen. {error}")
+        elif phase == "DONE":
+            if self.job_name == "Home All":
+                self.finish_job("Home All abgeschlossen · Referenzpositionen A1–A4 übernommen.")
+            else:
+                self.finish_job(f"{self.job_name} abgeschlossen.")
+        else:
+            description = job_fault_text(phase, self.job_profile).rstrip(".")
+            self.finish_job(f"{self.job_name} abgebrochen. {description}.")
+
+    def finish_job(self, status: str):
+        self.set_job_status(status)
+        self.cancel_job_lease()
+        if self.manual_link is not None:
+            self.manual_link.stop()
+        self.active_job_id = None
+        self.job_targets.clear()
+        self.job_stopping = False
+        self.update_job_controls()
+
+    def set_job_status(self, text: str):
+        status = self.home_status if self.job_name == "Home All" else self.job_execution_status
+        status.set(text)
 
     def close(self):
         self.clear_manual_connection()
@@ -245,7 +509,11 @@ class Bedienung:
         self.root.destroy()
 
 
-if __name__ == "__main__":
+def main():
     window = tk.Tk()
     Bedienung(window)
     window.mainloop()
+
+
+if __name__ == "__main__":
+    main()

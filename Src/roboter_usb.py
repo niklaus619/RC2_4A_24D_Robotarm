@@ -68,10 +68,13 @@ def probe(port: serial.Serial, stop: Event, timeout: float) -> bool:
 
 def read_manual(port: serial.Serial, link: ManualLink, view: str, *, commands: bool) -> Snapshot | None:
     slot, request, request_id = link.take()
-    if slot == FIFTH_DRIVER_INDEX and view not in ("RC2_VIEW5", "RC2_VIEW6", "RC2_VIEW7", "RC2_VIEW8"):
+    if slot == FIFTH_DRIVER_INDEX and view not in (
+        "RC2_VIEW5", "RC2_VIEW6", "RC2_VIEW7", "RC2_VIEW8", "RC2_VIEW9", "RC2_VIEWA"
+    ):
         slot = 0
     port.write((request if commands else b"") + f"{view} {slot}\n".encode("ascii"))
-    snapshot = parse_snapshot(port.read_until(b"\n", size=160), slot)
+    response = port.read_until(b"\n", size=256)
+    snapshot = parse_snapshot(response, slot) if response.endswith(b"\n") else None
     if snapshot is not None and commands and request_id is not None:
         # Die Statusabfrage folgt dem Fahrbefehl im selben seriellen Datenstrom.
         return replace(snapshot, request_id=request_id)
@@ -102,9 +105,9 @@ def monitor_connection(
                 return
             if stop.is_set():
                 return
-            events.put(("ready", f"Verbunden mit {device} · Firmware-Protokoll 1"))
+            events.put(("ready", f"Verbunden mit {device} · RC2-Steuerkanal aktiv"))
             if manual is not None:
-                for view in ("RC2_VIEW8", "RC2_VIEW7", "RC2_VIEW6", "RC2_VIEW5", "RC2_VIEW4", "RC2_VIEW3", "RC2_VIEW2", "RC2_VIEW"):
+                for view in ("RC2_VIEWA", "RC2_VIEW9", "RC2_VIEW8", "RC2_VIEW7", "RC2_VIEW6", "RC2_VIEW5", "RC2_VIEW4", "RC2_VIEW3", "RC2_VIEW2", "RC2_VIEW"):
                     if stop.is_set():
                         return
                     snapshot = read_manual(port, manual, view, commands=False)
@@ -117,6 +120,12 @@ def monitor_connection(
                             if stop.wait(.08):
                                 break
                             snapshot = read_manual(port, manual, view, commands=True)
+                            if snapshot is None and not stop.is_set():
+                                manual.stop()
+                                port.write(b"RC2_STOP\n")
+                                events.put(("motion_interrupted", "Statusantwort unterbrochen. Fahrt abgebrochen."))
+                                port.reset_input_buffer()
+                                snapshot = read_manual(port, manual, view, commands=False)
                         if not stop.is_set():
                             events.put(("error", f"Live-Verbindung zu {device} unterbrochen."))
                     finally:
