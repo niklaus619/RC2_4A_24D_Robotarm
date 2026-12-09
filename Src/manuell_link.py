@@ -51,6 +51,8 @@ class Snapshot:
     job_status: str = "IDLE"
     measurements: Measurements | None = None
     pose: tuple[tuple[int, int], ...] | None = None
+    supports_measurements: bool = False
+    position_rates: tuple[int, ...] | None = None
 
 
 def parse_snapshot(line: bytes, slot: int) -> Snapshot | None:
@@ -64,23 +66,30 @@ def parse_snapshot(line: bytes, slot: int) -> Snapshot | None:
         fifth_enabled = None
         measurements = None
         pose = None
+        position_rates = None
         job_id = 0
         job_status = "IDLE"
-        if prefix in ("RC2_VIEW/9", "RC2_VIEW/A"):
-            idle_length = 19 if prefix == "RC2_VIEW/A" else 9
+        job_view = prefix in ("RC2_VIEW/A", "RC2_VIEW/B")
+        if prefix == "RC2_VIEW/9" or job_view:
+            idle_length = 19 if job_view else 9
+            if prefix == "RC2_VIEW/B" and len(drive_state) == idle_length + 5 and drive_state[2] == "DONE":
+                position_rates = tuple(map(int, drive_state[idle_length:]))
+                if any(rate < 0 for rate in position_rates):
+                    return None
+                drive_state = drive_state[:idle_length]
             if len(drive_state) not in (3, idle_length):
                 return None
             job_id = int(drive_state[1])
             job_status = drive_state[2]
             if len(drive_state) == idle_length:
                 measurements = parse_measurements(drive_state[-6:])
-                if prefix == "RC2_VIEW/A":
+                if job_view:
                     pose = tuple((int(drive_state[i]), int(drive_state[i + 1])) for i in range(3, 13, 2))
             drive_state = drive_state[:1]
         elif prefix == "RC2_VIEW/8":
             measurements = parse_measurements(drive_state[1:])
             drive_state = drive_state[:1]
-        fifth_supported = prefix in ("RC2_VIEW/5", "RC2_VIEW/6", "RC2_VIEW/7", "RC2_VIEW/8", "RC2_VIEW/9", "RC2_VIEW/A")
+        fifth_supported = job_view or prefix in ("RC2_VIEW/5", "RC2_VIEW/6", "RC2_VIEW/7", "RC2_VIEW/8", "RC2_VIEW/9")
         if (prefix in ("RC2_VIEW/3", "RC2_VIEW/4") or fifth_supported) and drive_state in (["0"], ["1"], ["2"]):
             enabled = drive_state[0] != "0"
             safe_drive_group = fifth_supported or drive_state[0] != "2"
@@ -96,8 +105,10 @@ def parse_snapshot(line: bytes, slot: int) -> Snapshot | None:
                         prefix == "RC2_VIEW/4" or fifth_supported, fifth_enabled=fifth_enabled,
                         supports_switch_zero=fifth_supported and prefix != "RC2_VIEW/5",
                         supports_ramps=fifth_supported and prefix not in ("RC2_VIEW/5", "RC2_VIEW/6"),
-                        supports_jobs=prefix == "RC2_VIEW/A", job_id=job_id, job_status=job_status,
-                        measurements=measurements, pose=pose)
+                        supports_jobs=job_view, job_id=job_id, job_status=job_status,
+                        measurements=measurements, pose=pose,
+                        supports_measurements=job_view or prefix in ("RC2_VIEW/8", "RC2_VIEW/9"),
+                        position_rates=position_rates)
     except (ValueError, UnicodeError):
         return None
 

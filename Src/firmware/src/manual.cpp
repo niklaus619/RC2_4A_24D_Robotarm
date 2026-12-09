@@ -15,7 +15,7 @@ constexpr uint8_t Outputs[] = {8, 9, 10};
 constexpr uint8_t FanOutput = 1;  // DO 2 / D9
 constexpr long TravelLimit = 1000000L;
 constexpr long MaxJogRate = 10000;
-constexpr long MaxProductionRate = 80000;
+constexpr long MaxProductionRate = 800000;
 constexpr long MaxRampMs = 5000;
 constexpr unsigned long LeaseMs = 250;
 constexpr uint8_t AxisCount = sizeof(Drivers) / sizeof(Drivers[0]);
@@ -50,6 +50,7 @@ struct Motion {
     const __FlashStringHelper* status = nullptr;
     bool pending = false;
     long target = 0;
+    unsigned long positioningStartedAt = 0, positioningDurationMs = 0;
 };
 Motion motions[AxisCount];
 DriveMode driveMode = DrivesOff;
@@ -58,6 +59,8 @@ struct HomeJob {
     unsigned long id = 0;
     bool running = false;
     bool firstStage = false;
+    bool positioning = false;
+    bool positionRatesReady = false;
     int8_t blockedSlot = -1;
     int8_t blockedSwitch = 0;
     const __FlashStringHelper* status = nullptr;
@@ -273,6 +276,7 @@ void activateJobAxis(Motion& motion) {
             return;
         }
         setDirection(motion, delta < 0 ? -1 : 1);
+        motion.positioningStartedAt = motion.rampTick;
     }
     motion.status = F("FAEHRT");
 }
@@ -287,6 +291,7 @@ void keepJob(unsigned long id) {
 void startHomeAll(const long* args, bool positioning = false) {
     const unsigned long id = args[0];
     if (id == 0) {
+        homeJob.positionRatesReady = false;
         homeJob.status = F("PARAMETER");
         return;
     }
@@ -294,6 +299,7 @@ void startHomeAll(const long* args, bool positioning = false) {
         keepJob(id);
         return;
     }
+    homeJob.positionRatesReady = false;
     if (homeJob.running) {
         for (Motion& motion : motions) {
             if (motion.jobMember && motion.id == homeJob.id && motion.direction) {
@@ -352,6 +358,7 @@ void startHomeAll(const long* args, bool positioning = false) {
 
     homeJob.running = true;
     homeJob.firstStage = !positioning;
+    homeJob.positioning = positioning;
     homeJob.status = positioning ? F("POSITION") : F("HOME_A4");
     for (uint8_t index = 0; index < 4; ++index) {
         const long* axis = args + 1 + index * fields;
@@ -425,6 +432,7 @@ void updateHomeJob() {
         }
     } else if (allComplete) {
         homeJob.running = false;
+        homeJob.positionRatesReady = homeJob.positioning;
         homeJob.status = F("DONE");
     }
 }
@@ -449,27 +457,39 @@ void view(uint8_t slot, char version) {
         Serial.write(' ');
         Serial.write(version >= '3' ? '0' + driveMode : (driveMode == DrivesOff ? '0' : '1'));
     }
-    if (version == '9' || version == 'A') {
+    if (version == '9' || version == 'A' || version == 'B') {
         Serial.write(' ');
         Serial.print(homeJob.id);
         Serial.write(' ');
         Serial.print(homeJob.status ? homeJob.status : F("IDLE"));
-        if (version == 'A' && homeJob.blockedSlot >= 0) {
+        if (version >= 'A' && homeJob.blockedSlot >= 0) {
             Serial.write(':');
             Serial.print(static_cast<int>(homeJob.blockedSlot));
             Serial.write(':');
             Serial.print(static_cast<int>(homeJob.blockedSwitch));
         }
     }
-    if (version == 'A' && !manualMotionActive()) {
-        for (const Position& position : positions) {
-            Serial.write(' ');
-            Serial.print(position.steps);
-            Serial.write(' ');
-            Serial.print(position.reference);
+    if (version >= '8' && !manualMotionActive()) {
+        if (version >= 'A') {
+            for (const Position& position : positions) {
+                Serial.write(' ');
+                Serial.print(position.steps);
+                Serial.write(' ');
+                Serial.print(position.reference);
+            }
+        }
+        printMeasurements();
+        if (version == 'B' && homeJob.positionRatesReady) {
+            for (const Motion& axis : motions) {
+                unsigned long rate = 0;
+                if (axis.jobMember && axis.id == homeJob.id && axis.positioningDurationMs) {
+                    rate = (axis.span - axis.remaining) * 1000UL / axis.positioningDurationMs;
+                }
+                Serial.write(' ');
+                Serial.print(rate);
+            }
         }
     }
-    if (version >= '8' && !manualMotionActive()) printMeasurements();
     Serial.println();
 }
 }  // namespace
@@ -498,6 +518,8 @@ void updateMotion() {
         Position& position = positions[motion.slot];
         if (motion.jobMember && !motion.home && position.steps == motion.target) {
             motion.homeComplete = true;
+            const unsigned long elapsed = millis() - motion.positioningStartedAt;
+            motion.positioningDurationMs = elapsed ? elapsed : 1;
             stop(motion, F("POSITION_OK"));
             continue;
         }
@@ -643,13 +665,15 @@ bool handleManual(char* line) {
         if (readArguments(args, 61)) startHomeAll(args, true);
         else {
             stopAll(F("PARAMETER"));
+            homeJob.positionRatesReady = false;
             homeJob.status = F("PARAMETER");
         }
     } else if (strcmp(command, "RC2_VIEW") == 0 || strcmp(command, "RC2_VIEW2") == 0 ||
                strcmp(command, "RC2_VIEW3") == 0 || strcmp(command, "RC2_VIEW4") == 0 ||
                strcmp(command, "RC2_VIEW5") == 0 || strcmp(command, "RC2_VIEW6") == 0 ||
                strcmp(command, "RC2_VIEW7") == 0 || strcmp(command, "RC2_VIEW8") == 0 ||
-               strcmp(command, "RC2_VIEW9") == 0 || strcmp(command, "RC2_VIEWA") == 0) {
+               strcmp(command, "RC2_VIEW9") == 0 || strcmp(command, "RC2_VIEWA") == 0 ||
+               strcmp(command, "RC2_VIEWB") == 0) {
         long args[1];
         const char version = command[8] ? command[8] : '1';
         if (readArguments(args, 1) && args[0] >= 0 && args[0] < AxisCount) view(args[0], version);

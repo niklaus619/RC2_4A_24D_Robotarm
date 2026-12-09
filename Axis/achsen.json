@@ -9,7 +9,7 @@
     "steckplatz": "E0",
     "schritte_pro_einheit": "233",
     "jog_rate": "10000",
-    "production_rate": "30000",
+    "production_rate": "200000",
     "messweg": "360",
     "richtung": "Invertiert",
     "referenzrichtung": "−",
@@ -26,12 +26,12 @@
     "steckplatz": "X",
     "schritte_pro_einheit": "168",
     "jog_rate": "6000",
-    "production_rate": "30000",
+    "production_rate": "200000",
     "messweg": "360",
     "richtung": "Normal",
     "referenzrichtung": "−",
-    "anfahrzeit_ms": "1200",
-    "bremszeit_ms": "1200"
+    "anfahrzeit_ms": "2000",
+    "bremszeit_ms": "2000"
   },
   "A3": {
     "referenz": "D19 LOW",
@@ -43,12 +43,12 @@
     "steckplatz": "E1",
     "schritte_pro_einheit": "450",
     "jog_rate": "6000",
-    "production_rate": "30000",
+    "production_rate": "200000",
     "messweg": "360",
     "richtung": "Normal",
     "referenzrichtung": "−",
-    "anfahrzeit_ms": "1200",
-    "bremszeit_ms": "1200"
+    "anfahrzeit_ms": "2000",
+    "bremszeit_ms": "2000"
   },
   "A4": {
     "referenz": "D14 LOW",
@@ -64,8 +64,8 @@
     "messweg": "360",
     "richtung": "Invertiert",
     "referenzrichtung": "−",
-    "anfahrzeit_ms": "1000",
-    "bremszeit_ms": "1000"
+    "anfahrzeit_ms": "2000",
+    "bremszeit_ms": "2000"
   },
   "A5": {
     "referenz": "—",
@@ -76,7 +76,7 @@
     "maximum": "10000",
     "steckplatz": "Y",
     "schritte_pro_einheit": "5",
-    "jog_rate": "2000",
+    "jog_rate": "200",
     "production_rate": "2000",
     "messweg": "100000",
     "richtung": "Normal",

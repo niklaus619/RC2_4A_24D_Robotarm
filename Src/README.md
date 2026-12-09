@@ -83,7 +83,9 @@ RC2_DOUT DO1 OFF
 
 Unter **Einstellungen → Antrieb und Inbetriebnahme** stehen zwei Werte pro Achse in Schritten pro Sekunde. Die **Jograte** gilt im Handbetrieb und bei der Referenzfahrt, auch beim Start eines Jobs. Die Feinanfahrt am Referenzschalter verwendet weiterhin ein Fünftel der Jograte. Die **Produktionsgeschwindigkeit** gilt für die Fahrten zu den Teach-Punkten im JBI-Job.
 
-Die Jograte ist auf 10 000 Schritte/s begrenzt. Für die Produktionsgeschwindigkeit kannst du mit der aktualisierten Mega-Firmware bis zu 80 000 Schritte/s als Zielrate einstellen. Die tatsächlich ausgegebene Schrittfrequenz hängt von der verfügbaren Rechenzeit ab, insbesondere bei mehreren gleichzeitig fahrenden Achsen.
+Die Jograte ist auf 10 000 Schritte/s begrenzt. Für die Produktionsgeschwindigkeit kannst du mit der aktualisierten Mega-Firmware bis zu 800 000 Schritte/s als Zielrate einstellen. Die tatsächlich ausgegebene Schrittfrequenz hängt unter anderem von Rampen, Fahrstrecke und verfügbarer Rechenzeit ab. Die Firmware hält jeden Schrittimpuls 5 µs lang und verarbeitet gleichzeitig fahrende Achsen nacheinander.
+
+Während einer Jobfahrt sendet der PC die Fahrfreigabe alle 60 ms. Die Statusabfragen laufen unabhängig davon im Abstand von 200 ms. Bei ausbleibender Statusantwort bricht die Bedienoberfläche die Fahrt ab. Mit aktualisierter Firmware zeigt **Letzter Teach-Punkt** die durchschnittlich ausgegebenen Schrittimpulse pro Sekunde je Achse, einschliesslich Anfahr- und Bremsrampe. Die Anzeige lässt sich mit der Produktions-Sollrate vergleichen. Die Firmware ermittelt diesen Wert aus der Impulszahl und Fahrzeit. Eine Achse, die für den Punkt stehen blieb, zeigt 0.
 
 ```text
 RC2_HOME ALL

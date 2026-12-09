@@ -209,6 +209,7 @@ class Handbetrieb:
             wrap_label(label, 560, inset=20)
 
         self.temperatures = []
+        self.temperature_status = tk.StringVar(master=self.window)
         self.inputs = []
         self.outputs = []
         self.output_buttons = []
@@ -223,10 +224,13 @@ class Handbetrieb:
             temperatures.columnconfigure(column, weight=1)
             ttk.Label(temperatures, text=axis).grid(row=0, column=column)
             value = tk.StringVar(master=self.window, value=EMPTY)
-            ttk.Label(temperatures, textvariable=value, width=9, anchor="center", style="Reading.TLabel").grid(
+            ttk.Label(temperatures, textvariable=value, width=10, anchor="center", style="Reading.TLabel").grid(
                 row=1, column=column, sticky="ew", padx=3, pady=(3, 0)
             )
             self.temperatures.append(value)
+        status = ttk.Label(temperatures, textvariable=self.temperature_status, wraplength=500, style="Muted.TLabel")
+        status.grid(row=2, column=0, columnspan=len(AXES), sticky="ew", pady=(6, 0))
+        wrap_label(status, 610, inset=20)
 
         inputs = ttk.LabelFrame(content, text="Digitale Eingänge", padding=10)
         inputs.pack(fill="x", pady=10)
@@ -293,12 +297,25 @@ class Handbetrieb:
             self.axis_chooser.configure(state="disabled" if running else "readonly")
             self.show(self.snapshot)
 
+    def show_temperatures(self, snapshot: Snapshot | None):
+        readings = (None,) * len(AXES)
+        if snapshot is None:
+            status = "Mit der RC2_4A-Firmware verbinden."
+        elif snapshot.measurements is not None:
+            readings = snapshot.measurements.temperatures_centi
+            status = "Kein Messwert für Achsen ohne erreichbaren MCP9808." if None in readings else ""
+        elif snapshot.supports_measurements:
+            status = "Temperaturmessung im Stillstand."
+        else:
+            status = "Diese Firmware liefert keine Temperaturdaten."
+        for indicator, reading in zip(self.temperatures, readings):
+            indicator.set("Kein Wert" if reading is None else f"{reading / 100:.1f}".replace(".", ","))
+        self.temperature_status.set(status)
+
     def show(self, snapshot: Snapshot | None):
         self.snapshot = snapshot
-        measurements = snapshot.measurements if snapshot is not None else None
-        readings = measurements.temperatures_centi if measurements is not None else (None,) * len(AXES)
-        for indicator, reading in zip(self.temperatures, readings):
-            indicator.set(EMPTY if reading is None else f"{reading / 100:.1f}".replace(".", ","))
+        if self.temperatures:
+            self.show_temperatures(snapshot)
         values = self.profile[self.axis.get()]
         manual_zero = uses_manual_zero(self.axis.get(), values)
         self.bounds.set(f"Softwaregrenzen  {values['minimum'] or EMPTY}  bis  {values['maximum'] or EMPTY}  {values['einheit']}")

@@ -25,7 +25,7 @@ SLOT_IDS = {label: slot for slot, label in SLOT_LABELS.items()}
 DIRECTIONS = (EMPTY, "Normal", "Invertiert")
 SEEK_DIRECTIONS = (EMPTY, "−", "+")
 MAX_JOG_RATE = 10000
-MAX_PRODUCTION_RATE = 80000
+MAX_PRODUCTION_RATE = 800000
 MAX_RAMP_MS = 5000
 
 

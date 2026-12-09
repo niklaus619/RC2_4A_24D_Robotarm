@@ -13,6 +13,10 @@ from manuell_link import ManualLink, Snapshot, parse_snapshot
 
 BAUD_RATE = 115200
 MEGA_BOOT_DELAY = 1.5
+COMMAND_INTERVAL = .06
+STATUS_INTERVAL = .08
+JOB_STATUS_INTERVAL = .20
+STATUS_TIMEOUT = .12
 PROBE_PREFIX = b"RC2_4A? "
 REPLY_PREFIX = b"RC2_4A/1 "
 FACTORY_BANNER = b"INFO: Connected, please calibrate the mechanical coordinates!"
@@ -66,19 +70,56 @@ def probe(port: serial.Serial, stop: Event, timeout: float) -> bool:
     return query(port, stop, timeout) is not None
 
 
-def read_manual(port: serial.Serial, link: ManualLink, view: str, *, commands: bool) -> Snapshot | None:
-    slot, request, request_id = link.take()
-    if slot == FIFTH_DRIVER_INDEX and view not in (
-        "RC2_VIEW5", "RC2_VIEW6", "RC2_VIEW7", "RC2_VIEW8", "RC2_VIEW9", "RC2_VIEWA"
-    ):
-        slot = 0
-    port.write((request if commands else b"") + f"{view} {slot}\n".encode("ascii"))
+def probe_view(port: serial.Serial, view: str) -> Snapshot | None:
+    port.write(f"{view} 0\n".encode("ascii"))
     response = port.read_until(b"\n", size=256)
-    snapshot = parse_snapshot(response, slot) if response.endswith(b"\n") else None
-    if snapshot is not None and commands and request_id is not None:
-        # Die Statusabfrage folgt dem Fahrbefehl im selben seriellen Datenstrom.
-        return replace(snapshot, request_id=request_id)
-    return snapshot
+    return parse_snapshot(response, 0) if response.endswith(b"\n") else None
+
+
+def monitor_manual(port: serial.Serial, stop: Event, events: Queue, link: ManualLink, view: str) -> bool:
+    next_command = next_status = 0.0
+    slot = 0
+    job_motion = False
+    request_id = None
+    pending: tuple[int, int | None, float] | None = None
+    response = bytearray()
+    original_timeout = port.timeout
+    port.timeout = 0
+    try:
+        while not stop.is_set():
+            now = monotonic()
+            if now >= next_command:
+                slot, command, command_id = link.take()
+                port.write(command)
+                next_command = now + COMMAND_INTERVAL
+                if command_id != request_id:
+                    next_status = now
+                request_id = command_id
+                job_motion = command.startswith((b"RC2_HOMESTAGED ", b"RC2_MOVEALL ", b"RC2_KEEP "))
+            if pending is not None:
+                status_slot, status_request_id, deadline = pending
+                response.extend(port.read(256))
+                if b"\n" in response:
+                    snapshot = parse_snapshot(response.partition(b"\n")[0], status_slot)
+                    if snapshot is None:
+                        return False
+                    events.put(("snapshot", replace(snapshot, request_id=status_request_id)))
+                    response.clear()
+                    pending = None
+                elif now >= deadline or len(response) >= 256:
+                    return False
+            if pending is None and now >= next_status:
+                status_slot = slot
+                if slot == FIFTH_DRIVER_INDEX and view in ("RC2_VIEW", "RC2_VIEW2", "RC2_VIEW3", "RC2_VIEW4"):
+                    status_slot = 0
+                port.write(f"{view} {status_slot}\n".encode("ascii"))
+                # Die Antwort gehört zu dem Befehl vor dieser Abfrage.
+                pending = status_slot, request_id, monotonic() + STATUS_TIMEOUT
+                next_status = now + (JOB_STATUS_INTERVAL if job_motion else STATUS_INTERVAL)
+            stop.wait(.005)
+        return True
+    finally:
+        port.timeout = original_timeout
 
 
 def monitor_connection(
@@ -107,25 +148,24 @@ def monitor_connection(
                 return
             events.put(("ready", f"Verbunden mit {device} · RC2-Steuerkanal aktiv"))
             if manual is not None:
-                for view in ("RC2_VIEWA", "RC2_VIEW9", "RC2_VIEW8", "RC2_VIEW7", "RC2_VIEW6", "RC2_VIEW5", "RC2_VIEW4", "RC2_VIEW3", "RC2_VIEW2", "RC2_VIEW"):
+                for view in ("RC2_VIEWB", "RC2_VIEWA", "RC2_VIEW9", "RC2_VIEW8", "RC2_VIEW7", "RC2_VIEW6",
+                             "RC2_VIEW5", "RC2_VIEW4", "RC2_VIEW3", "RC2_VIEW2", "RC2_VIEW"):
                     if stop.is_set():
                         return
-                    snapshot = read_manual(port, manual, view, commands=False)
+                    snapshot = probe_view(port, view)
                     if snapshot is not None:
                         break
                 if snapshot is not None:
                     try:
                         while snapshot is not None and not stop.is_set():
                             events.put(("snapshot", snapshot))
-                            if stop.wait(.08):
+                            if monitor_manual(port, stop, events, manual, view) or stop.is_set():
                                 break
-                            snapshot = read_manual(port, manual, view, commands=True)
-                            if snapshot is None and not stop.is_set():
-                                manual.stop()
-                                port.write(b"RC2_STOP\n")
-                                events.put(("motion_interrupted", "Statusantwort unterbrochen. Fahrt abgebrochen."))
-                                port.reset_input_buffer()
-                                snapshot = read_manual(port, manual, view, commands=False)
+                            manual.stop()
+                            port.write(b"RC2_STOP\n")
+                            events.put(("motion_interrupted", "Statusantwort unterbrochen. Fahrt abgebrochen."))
+                            port.reset_input_buffer()
+                            snapshot = probe_view(port, view)
                         if not stop.is_set():
                             events.put(("error", f"Live-Verbindung zu {device} unterbrochen."))
                     finally:

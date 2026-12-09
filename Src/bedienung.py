@@ -9,8 +9,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from achs_ib import AchsInbetriebnahme
-from achsprofil import load_profile, profile_path
-from home_all import JOB_ACTIVE, home_all_arguments, required_fifth, teach_references
+from achsprofil import SLOTS, load_profile, profile_path
+from home_all import HOME_AXES, JOB_ACTIVE, TEACH_AXES, home_all_arguments, required_fifth, teach_references
 from inform_job import InformJob, JobMove, JobOutput, JobWait, append_cube_waypoint, insert_job_output, load_job
 from manuell import Handbetrieb, job_fault_text
 from manuell_link import ManualLink, Snapshot
@@ -59,10 +59,11 @@ class Bedienung:
         self.port = tk.StringVar()
         self.firmware = tk.StringVar(value=FACTORY_MODE)
         self.connection_status = tk.StringVar(value="Getrennt")
-        self.supply_voltage = tk.StringVar(value="Versorgungsspannung — V")
+        self.supply_voltage = tk.StringVar(value="Lastversorgung · USB getrennt")
         self.job_summary = tk.StringVar(value="Keine INFORM-Datei geladen")
         self.job_path = tk.StringVar()
         self.job_execution_status = tk.StringVar(value="INFORM-Datei laden, um einen Job auszuführen.")
+        self.job_rate_status = tk.StringVar()
         self.home_status = tk.StringVar(value="Home All referenziert A4, danach A1–A3.")
 
         page = ScrollPage(root, padding=20)
@@ -88,9 +89,9 @@ class Bedienung:
         status_label = ttk.Label(connection, textvariable=self.connection_status, wraplength=550)
         status_label.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(10, 0))
         wrap_label(status_label, 740, inset=24)
-        ttk.Label(connection, textvariable=self.supply_voltage, style="Muted.TLabel").grid(
-            row=3, column=0, columnspan=5, sticky="w", pady=(4, 0)
-        )
+        voltage_label = ttk.Label(connection, textvariable=self.supply_voltage, style="Muted.TLabel", wraplength=500)
+        voltage_label.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(4, 0))
+        wrap_label(voltage_label, 700, inset=24)
         connection.columnconfigure(1, weight=1)
         self.ports.bind("<<ComboboxSelected>>", lambda _event: self.update_controls())
         modes = ttk.Frame(connection)
@@ -131,6 +132,9 @@ class Bedienung:
         status = ttk.Label(jobs, textvariable=self.job_execution_status, wraplength=520)
         status.pack(fill="x", pady=(0, 8))
         wrap_label(status, 850, inset=24)
+        rate_status = ttk.Label(jobs, textvariable=self.job_rate_status, style="Muted.TLabel", wraplength=520)
+        rate_status.pack(fill="x", pady=(0, 8))
+        wrap_label(rate_status, 850, inset=24)
         self.run_job_button = ttk.Button(actions, text="RC2-Job ausführen", command=self.execute_job,
                                          state="disabled", style="Primary.TButton")
         self.run_job_button.pack(side="right")
@@ -182,6 +186,10 @@ class Bedienung:
         if self.teach_dialog is not None:
             self.teach_dialog.set_link(self.manual_link)
         self.connection_status.set(f"Prüfe {device} …")
+        self.supply_voltage.set(
+            "Lastversorgung · keine Messdaten im Herstellermodus" if factory
+            else "Lastversorgung · warte auf Messdaten"
+        )
         self.update_controls()
         Thread(
             target=monitor_connection,
@@ -220,9 +228,7 @@ class Bedienung:
                     self.snapshot = detail
                     self.snapshot_at = monotonic()
                     self.handle_job_snapshot(detail)
-                    voltage_mv = detail.measurements.voltage_mv if detail.measurements is not None else None
-                    voltage = "—" if voltage_mv is None else f"{voltage_mv / 1000:.2f}".replace(".", ",")
-                    self.supply_voltage.set(f"Versorgungsspannung {voltage} V")
+                    self.show_voltage(detail)
                     self.show_inputs(detail.inputs)
                     if self.manual_dialog is not None:
                         self.manual_dialog.show(detail)
@@ -242,6 +248,19 @@ class Bedienung:
         self.input_bits = bits
         if self.axis_dialog is not None:
             self.axis_dialog.show_inputs(bits)
+
+    def show_voltage(self, snapshot: Snapshot):
+        if snapshot.measurements is not None:
+            voltage_mv = snapshot.measurements.voltage_mv
+            if voltage_mv is None:
+                reading = "kein Messwert vom INA226 (0x40)"
+            else:
+                reading = f"{voltage_mv / 1000:.2f} V".replace(".", ",")
+        elif snapshot.supports_measurements:
+            reading = "Messung im Stillstand"
+        else:
+            reading = "Firmware liefert keine Messdaten"
+        self.supply_voltage.set(f"Lastversorgung · {reading}")
 
     def open_axis_dialog(self):
         if self.active_job_id is not None:
@@ -312,7 +331,7 @@ class Bedienung:
         self.job_stopping = False
         self.manual_link = None
         self.snapshot = None
-        self.supply_voltage.set("Versorgungsspannung — V")
+        self.supply_voltage.set("Lastversorgung · USB getrennt")
         if self.manual_dialog is not None:
             self.manual_dialog.set_home_running(False)
             self.manual_dialog.set_link(None)
@@ -340,6 +359,7 @@ class Bedienung:
         self.job_summary.set(f"{job.name}  ·  {job.positions} Positionen  ·  {job.instructions} Anweisungen")
         self.job_path.set(str(job.path))
         self.current_job = job
+        self.job_rate_status.set("")
         self.job_execution_status.set(
             f"{len(job.steps)} Teach-Punkte gespeichert." if job.steps else
             f"{job.name} geladen. Teach-Punkte im Teach-Betrieb aufnehmen." if job.home_all else
@@ -452,11 +472,13 @@ class Bedienung:
             status.set(str(error))
             return
         self.job_steps = steps
+        if job is not None:
+            self.job_rate_status.set("")
         self.job_pending_output = None
         self.job_name = name
         self.job_profile = profile
         self.job_stopping = False
-        self.set_job_status(f"{name} startet die Referenzfahrt.")
+        self.set_job_status(f"{name} startet die Referenzfahrt mit Jograte.")
         self.renew_job_lease()
         self.update_job_controls()
 
@@ -517,14 +539,20 @@ class Bedienung:
             return
         phase = snapshot.job_status
         if phase in JOB_ACTIVE:
-            if not self.job_stopping:
-                description = {"HOME_A4": "A4 referenziert", "HOME_A1_A3": "A1–A3 referenzieren",
-                               "POSITION": "Teach-Punkt wird angefahren"}[phase]
-                self.set_job_status(f"{self.job_name} · {description}.")
+            if not self.job_stopping and phase != "POSITION":
+                description = "A4 referenziert" if phase == "HOME_A4" else "A1–A3 referenzieren"
+                self.set_job_status(f"{self.job_name} · {description} mit Jograte.")
             return
         if self.job_stopping or phase == "STOP":
             self.finish_job(f"{self.job_name} gestoppt.")
         elif phase == "DONE":
+            if snapshot.position_rates is not None and self.job_name != "Home All":
+                rates = []
+                for axis in TEACH_AXES:
+                    slot = SLOTS.index(self.job_profile[axis]["steckplatz"]) - 1
+                    rate = snapshot.position_rates[slot]
+                    rates.append(f"{axis} {rate:,}".replace(",", " "))
+                self.job_rate_status.set(f"Letzter Teach-Punkt · Ø Schrittimpulse/s · {', '.join(rates)}")
             self.advance_job(snapshot)
         else:
             description = job_fault_text(phase, self.job_profile).rstrip(".")
@@ -553,6 +581,13 @@ class Bedienung:
                 self.set_job_status(f"{self.job_name} · {step.label}.")
             else:
                 self.active_job_id = self.manual_link.start_job(step, positioning=True)
+                rates = ", ".join(
+                    f"{axis} {rate:,}".replace(",", " ")
+                    for axis, rate in zip(HOME_AXES, step[2::15], strict=True)
+                )
+                self.set_job_status(
+                    f"{self.job_name} · Teach-Punkt wird angefahren. Produktions-Sollrate in Schritten/s · {rates}"
+                )
         except RuntimeError as error:
             self.finish_job(f"{self.job_name} abgebrochen. {error}")
         else:

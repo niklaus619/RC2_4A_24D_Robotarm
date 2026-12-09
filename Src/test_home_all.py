@@ -90,11 +90,11 @@ class HomeAllTests(unittest.TestCase):
 
     def test_production_rate_has_separate_limit_above_16_bits(self):
         profile = load_profile(profile_path())
-        profile["A1"].update(jog_rate="10000", production_rate="80000")
+        profile["A1"].update(jog_rate="10000", production_rate="800000")
         validate_profile(profile)
         target = home_all_arguments(profile, (0, 0, 0, 0), production_percent=Decimal(100))
-        self.assertEqual(target[15 * HOME_AXES.index("A1") + 2], 80000)
-        for field, value in (("jog_rate", "10001"), ("production_rate", "80001")):
+        self.assertEqual(target[15 * HOME_AXES.index("A1") + 2], 800000)
+        for field, value in (("jog_rate", "10001"), ("production_rate", "800001")):
             with self.subTest(field=field):
                 previous = profile["A1"][field]
                 profile["A1"][field] = value
@@ -126,6 +126,16 @@ class HomeAllTests(unittest.TestCase):
         self.assertEqual((snapshot.job_id, snapshot.job_status), (42, "DONE"))
         self.assertEqual(snapshot.measurements.voltage_mv, 12000)
         self.assertEqual(snapshot.pose[3], (4, 44))
+
+    def test_position_rates_are_separate_from_pose_and_measurements(self):
+        response = (b"RC2_VIEW/B 0 0 0 POSITION_OK 000000000 000 2 42 DONE 1 11 2 22 3 33 4 44 5 55 "
+                    b"12000 2500 2510 2520 2530 2540 4000 0 1950 9320 12000")
+        snapshot = parse_snapshot(response, 0)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot.position_rates, (4000, 0, 1950, 9320, 12000))
+        self.assertEqual(snapshot.pose[3], (4, 44))
+        self.assertEqual(snapshot.measurements.voltage_mv, 12000)
+        self.assertIsNone(parse_snapshot(response.replace(b"DONE", b"POSITION"), 0))
 
     def test_link_sends_batch_home_command(self):
         link = ManualLink()
