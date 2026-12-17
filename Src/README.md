@@ -85,6 +85,10 @@ Unter **Einstellungen → Antrieb und Inbetriebnahme** stehen zwei Werte pro Ach
 
 Die Jograte ist auf 10 000 Schritte/s begrenzt. Für die Produktionsgeschwindigkeit kannst du mit der aktualisierten Mega-Firmware bis zu 800 000 Schritte/s als Zielrate einstellen. Die tatsächlich ausgegebene Schrittfrequenz hängt unter anderem von Rampen, Fahrstrecke und verfügbarer Rechenzeit ab. Die Firmware hält jeden Schrittimpuls 5 µs lang und verarbeitet gleichzeitig fahrende Achsen nacheinander.
 
+Die mechanisch erreichbare Geschwindigkeit hängt unter Last von der Versorgungsspannung und dem verfügbaren Strom des Netzteils (PSU) sowie vom zulässigen und eingestellten Motorstrom der Schrittmotortreiber ab. Beim gleichzeitigen Verfahren mehrerer Achsen muss das Netzteil den Strombedarf aller aktiven Antriebe decken. Mit zunehmender Drehzahl sinkt das verfügbare Drehmoment der Schrittmotoren. Je nach Nutzlast und Beschleunigung können die Achsen bei einer zu hohen Sollgeschwindigkeit Schritte verlieren.
+
+Der in diesem Projekt verwendete, über AliExpress erhältliche Roboterarm ist für leichte Aufgaben ausgelegt und hat begrenzte Reserven bei Nutzlast, Geschwindigkeit und Beschleunigung. Die 800 000 Schritte/s sind ein einstellbarer Sollwert der Firmware. Die am Roboter zuverlässig erreichbare Geschwindigkeit muss für die jeweilige Nutzlast und Bewegung ermittelt werden.
+
 Während einer Jobfahrt sendet der PC die Fahrfreigabe alle 60 ms. Die Statusabfragen laufen unabhängig davon im Abstand von 200 ms. Bei ausbleibender Statusantwort bricht die Bedienoberfläche die Fahrt ab. Mit aktualisierter Firmware zeigt **Letzter Teach-Punkt** die durchschnittlich ausgegebenen Schrittimpulse pro Sekunde je Achse, einschliesslich Anfahr- und Bremsrampe. Die Anzeige lässt sich mit der Produktions-Sollrate vergleichen. Die Firmware ermittelt diesen Wert aus der Impulszahl und Fahrzeit. Eine Achse, die für den Punkt stehen blieb, zeigt 0.
 
 ```text
