@@ -77,6 +77,12 @@ def configure_theme(root):
     style.map("Treeview.Heading", background=[("active", "#6D492F")])
 
 
+def add_signature(window):
+    ttk.Label(window, text="17.12.2026 Niklaus Janett", style="Page.TLabel").pack(
+        side="bottom", anchor="e", padx=16, pady=(4, 8)
+    )
+
+
 def wrap_label(label, maximum, inset=0):
     """Wrap text to the available row width, keeping a readable line length."""
     def resize(event):
@@ -110,6 +116,7 @@ class ScrollPage(ttk.Frame):
 
     def __init__(self, window, *, padding=18):
         super().__init__(window, style="Page.TFrame")
+        add_signature(window)
         self.pack(fill="both", expand=True)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)

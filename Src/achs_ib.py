@@ -8,7 +8,7 @@ from achsprofil import (
     INPUT_PINS, MAPPINGS, MAX_JOG_RATE, MAX_PRODUCTION_RATE, RAMP_FIELDS, SEEK_DIRECTIONS, SLOT_IDS, SLOT_LABELS, UNITS,
     blank_profile, load_profile, profile_path, ramp_time, save_profile,
 )
-from oberflaeche import BACKGROUND, ScrollPage, wrap_label
+from oberflaeche import BACKGROUND, ScrollPage, add_signature, wrap_label
 
 
 class AchsInbetriebnahme:
@@ -119,6 +119,7 @@ class AchsInbetriebnahme:
         dialog.title(f"{axis} · Rampeneditor")
         dialog.transient(self.window)
         dialog.configure(background=BACKGROUND)
+        add_signature(dialog)
         content = ttk.Frame(dialog, padding=16, style="Page.TFrame")
         content.pack(fill="both", expand=True)
         content.columnconfigure(1, weight=1)
@@ -150,7 +151,7 @@ class AchsInbetriebnahme:
             row=4, column=1, sticky="e", pady=(10, 0)
         )
         dialog.update_idletasks()
-        dialog.minsize(content.winfo_reqwidth(), content.winfo_reqheight())
+        dialog.minsize(dialog.winfo_reqwidth(), dialog.winfo_reqheight())
         dialog.grab_set()
 
     def show_inputs(self, bits: str):
