@@ -1,11 +1,11 @@
 {
-  "freigegeben": false,
+  "freigegeben": true,
   "referenzsignaturen": [414716255, 232784585, 1786959380, 1633246774],
   "achsen": {
-    "A1": {"punkt_mm": null, "richtung": null},
-    "A2": {"punkt_mm": null, "richtung": null},
-    "A3": {"punkt_mm": null, "richtung": null},
-    "A4": {"punkt_mm": null, "richtung": null}
+    "A1": {"punkt_mm": [0, 0, 80], "richtung": [0, 0, 1]},
+    "A2": {"punkt_mm": [21.511, -20.911, 125], "richtung": [-0.102464, 0.963518, 0.247254]},
+    "A3": {"punkt_mm": [-9.457, -23.397, 276.854], "richtung": [0.764103, -0.619903, -0.178513]},
+    "A4": {"punkt_mm": [40.666, 91.576, 367.926], "richtung": [0.941221, 0.116131, -0.317202]}
   },
-  "tcp": {"position_mm": null, "x": null, "z": null}
+  "tcp": {"position_mm": [150, 75, 240], "x": [1, 0, 0], "z": [0, 0, 1]}
 }

@@ -1,12 +1,12 @@
-"""Teach-Fenster mit Achs-Jog, kartesischen Einzelschritten und Punktaufnahme."""
+"""Teach-Fenster mit Achs-Jog, kartesischem Jog und Punktaufnahme."""
 
 from time import monotonic
 import tkinter as tk
-from tkinter import font, ttk
+from tkinter import font, messagebox, ttk
 
 from achsprofil import SLOTS, limit_value
 from home_all import JOB_ACTIVE, TEACH_AXES, teach_pose
-from inform_job import JobMove, JobOutput, OUTPUT_LABELS
+from inform_job import JobMove, JobOutput, JobWait, OUTPUT_LABELS
 from kinematik import jog_arguments, load_geometry
 from manuell import Handbetrieb, job_fault_text
 from oberflaeche import scrollbar_feed, wrap_label
@@ -15,10 +15,12 @@ from oberflaeche import scrollbar_feed, wrap_label
 class TeachBetrieb(Handbetrieb):
     title = "Teach-Betrieb"
 
-    def __init__(self, parent, on_close, link, snapshot, job, open_job, capture):
+    def __init__(self, parent, on_close, link, snapshot, job, open_job, capture, delete_point):
         self.open_job = open_job
         self.capture_point = capture
+        self.delete_point = delete_point
         self.job = job
+        self.cart_jog = None
         self.cart_request = None
         self.cart_message = ""
         self.snapshot_at = 0.0
@@ -52,9 +54,11 @@ class TeachBetrieb(Handbetrieb):
         for axis, name in enumerate("XYZ"):
             ttk.Label(self.cartesian, text=name).grid(row=axis + 2, column=0, sticky="w")
             for column, sign in enumerate((-1, 1), start=1):
-                button = ttk.Button(self.cartesian, text="−" if sign < 0 else "+", style="Jog.TButton",
-                                    command=lambda i=axis, d=sign: self.move_cartesian(i, d))
+                button = ttk.Button(self.cartesian, text="−" if sign < 0 else "+", style="Jog.TButton")
                 button.grid(row=axis + 2, column=column, padx=3, pady=2, sticky="ew")
+                button.bind("<ButtonPress-1>", lambda event, i=axis, d=sign: self.start_cartesian(event, i, d))
+                button.bind("<ButtonRelease-1>", self.release_cartesian)
+                button.bind("<Leave>", self.release_cartesian)
                 self.cart_buttons.append(button)
         status = ttk.Label(self.cartesian, textvariable=self.cart_status, wraplength=480)
         status.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(6, 0))
@@ -73,17 +77,27 @@ class TeachBetrieb(Handbetrieb):
         self.record_button = ttk.Button(actions, text="Teach-Punkt speichern", command=self.record,
                                         style="Primary.TButton")
         self.record_button.pack(side="right")
+        self.move_type = ttk.Combobox(actions, values=("MoveJ", "MoveL"), width=7, state="readonly")
+        self.move_type.current(0)
+        self.move_type.pack(side="right", padx=6)
         outputs = ttk.Frame(points)
         outputs.pack(fill="x", pady=(0, 6))
-        self.output_choice = ttk.Combobox(outputs, values=list(OUTPUT_LABELS.values()), width=9, state="readonly")
+        self.output_choice = ttk.Combobox(outputs, values=(*OUTPUT_LABELS.values(), "Pause"), width=9, state="readonly")
         self.output_choice.current(0)
         self.output_choice.pack(side="left")
+        self.output_choice.bind("<<ComboboxSelected>>", self.update_action_fields)
         self.output_action = ttk.Combobox(outputs, values=("Ein", "Aus"), width=5, state="readonly")
         self.output_action.current(0)
         self.output_action.pack(side="left", padx=6)
-        self.record_output_button = ttk.Button(outputs, text="Schaltpunkt hinzufügen", command=self.record_output)
+        self.pause_fields = ttk.Frame(outputs)
+        self.pause_ms = tk.StringVar(master=self.window, value="1000")
+        ttk.Entry(self.pause_fields, textvariable=self.pause_ms, width=7).pack(side="left")
+        ttk.Label(self.pause_fields, text="ms").pack(side="left", padx=(4, 0))
+        self.record_output_button = ttk.Button(outputs, text="Schaltpunkt hinzufügen", command=self.record_action)
         self.record_output_button.pack(side="left")
-        hint = ttk.Label(points, text="Schaltpunkt nach der markierten Zeile einfügen oder ans Ende anhängen.",
+        self.delete_button = ttk.Button(outputs, text="Teach-Punkt löschen", command=self.delete_selected)
+        self.delete_button.pack(side="right")
+        hint = ttk.Label(points, text="Nach der markierten Zeile einfügen oder ans Ende anhängen.",
                          wraplength=480, style="Muted.TLabel")
         hint.pack(fill="x", pady=(0, 6))
         wrap_label(hint, 560, inset=20)
@@ -109,6 +123,7 @@ class TeachBetrieb(Handbetrieb):
         xbar.grid(row=1, column=0, sticky="ew")
         self.table.configure(yscrollcommand=scrollbar_feed(scroll), xscrollcommand=scrollbar_feed(xbar))
         self.table.grid(row=0, column=0, sticky="nsew")
+        self.table.bind("<<TreeviewSelect>>", self.refresh_delete_button)
         status = ttk.Label(points, textvariable=self.point_status, wraplength=480)
         status.pack(fill="x", pady=(4, 0))
         wrap_label(status, 560, inset=20)
@@ -126,13 +141,14 @@ class TeachBetrieb(Handbetrieb):
         if job is not None:
             for index, step in enumerate(job.steps, start=1):
                 if isinstance(step, JobMove):
-                    values = ("Position", *(self.axis_value(axis, steps)
-                                            for axis, steps in zip(TEACH_AXES, step.steps)))
+                    values = ("MoveL" if step.linear else "MoveJ", *(self.axis_value(axis, steps)
+                                                                   for axis, steps in zip(TEACH_AXES, step.steps)))
                 else:
                     values = (step.label,)
                 item = self.table.insert("", "end", text=str(index), values=values)
                 self.table.see(item)
         self.refresh_controls()
+        self.refresh_delete_button()
 
     def axis_value(self, axis, steps):
         values = self.profile[axis]
@@ -171,26 +187,65 @@ class TeachBetrieb(Handbetrieb):
 
     def show(self, snapshot):
         self.snapshot_at = monotonic() if snapshot is not None else 0
-        if self.cart_request is not None and snapshot is not None:
-            if snapshot.job_id == self.cart_request and snapshot.job_status not in JOB_ACTIVE:
-                status = snapshot.job_status
+        super().show(snapshot)
+        if self.cart_request is not None:
+            if snapshot is None or not snapshot.drives_enabled or not snapshot.safe_drive_group:
                 self.stop_motion()
-                self.cart_message = ("Schritt abgeschlossen." if status == "DONE"
-                                     else job_fault_text(status, self.profile))
+                self.cart_message = "Kartesische Fahrt abgebrochen. Antriebsfreigabe oder Status fehlt."
+            elif snapshot.job_id == self.cart_request and snapshot.job_status == "DONE":
+                self.cart_request = None
+                self.move_cartesian()
+            elif snapshot.job_id == self.cart_request and snapshot.job_status not in JOB_ACTIVE:
+                self.stop_motion()
+                self.cart_message = job_fault_text(snapshot.job_status, self.profile)
             elif snapshot.request_id == self.cart_request and snapshot.job_id != self.cart_request:
                 self.stop_motion()
                 self.cart_message = "Die Steuerung hat den kartesischen Start nicht bestätigt."
-        super().show(snapshot)
         self.refresh_controls()
 
-    def record_output(self):
+    def update_action_fields(self, _event=None):
+        if self.output_choice.get() == "Pause":
+            self.output_action.pack_forget()
+            self.pause_fields.pack(side="left", padx=6, before=self.record_output_button)
+            self.record_output_button.configure(text="Pause hinzufügen")
+        else:
+            self.pause_fields.pack_forget()
+            self.output_action.pack(side="left", padx=6, before=self.record_output_button)
+            self.record_output_button.configure(text="Schaltpunkt hinzufügen")
+
+    def record_action(self):
         if self.job is None or not self.job.home_all:
             return
-        channel = tuple(OUTPUT_LABELS)[self.output_choice.current()]
-        output = JobOutput(channel, self.output_action.current() == 0)
+        if self.output_choice.get() == "Pause":
+            duration = self.pause_ms.get().strip()
+            try:
+                if not duration.isascii() or not duration.isdecimal():
+                    raise ValueError()
+                action = JobWait(int(duration))
+            except ValueError:
+                messagebox.showerror("Ungültige Pause", "Eine ganze Anzahl Millisekunden ab 0 eingeben.",
+                                     parent=self.window)
+                return
+        else:
+            channel = tuple(OUTPUT_LABELS)[self.output_choice.current()]
+            action = JobOutput(channel, self.output_action.current() == 0)
         selection = self.table.selection()
         after = self.table.index(selection[0]) if selection else None
-        self.capture_point(self.job, self.profile, output, after=after)
+        self.capture_point(self.job, self.profile, action, after=after)
+
+    def refresh_delete_button(self, _event=None):
+        can_delete = self.job is not None and self.job.home_all and self.table.selection()
+        self.delete_button.configure(state="normal" if can_delete else "disabled")
+
+    def delete_selected(self):
+        job = self.job
+        selection = self.table.selection()
+        if job is None or not job.home_all or not selection:
+            return
+        index = self.table.index(selection[0])
+        if messagebox.askyesno("Teach-Punkt löschen", f"Punkt {index + 1} aus {job.name} löschen?",
+                               default=messagebox.NO, parent=self.window):
+            self.delete_point(job, index)
 
     def refresh_controls(self):
         try:
@@ -214,9 +269,10 @@ class TeachBetrieb(Handbetrieb):
             position = "TCP im Weltsystem   " + "   ".join(f"{name} {v:.2f} mm" for name, v in zip("XYZ", xyz))
         self.cart_position.set(position)
         for button in self.cart_buttons:
-            button.configure(state="normal" if self.geometry is not None and pose is not None else "disabled")
+            enabled = button is self.active_motion_button or (self.geometry is not None and pose is not None)
+            button.configure(state="normal" if enabled else "disabled")
         self.cart_status.set(self.geometry_error or self.cart_message or reason or
-                             "Ein Klick verfährt um einen Schritt. A4 bleibt für XYZ auf ihrem aktuellen Gelenkwinkel.")
+                             "− oder + gedrückt halten. A4 bleibt für XYZ auf ihrem aktuellen Gelenkwinkel.")
 
     def record(self):
         try:
@@ -224,38 +280,61 @@ class TeachBetrieb(Handbetrieb):
         except ValueError as error:
             self.point_status.set(str(error))
             return
-        self.capture_point(self.job, self.profile, pose)
+        self.capture_point(self.job, self.profile, pose, linear=self.move_type.get() == "MoveL")
 
-    def move_cartesian(self, axis, sign):
-        if self.geometry is None or self.mode.get() == "Achsen":
-            return
+    def start_cartesian(self, event, axis, sign):
+        if (
+            self.geometry is None or self.mode.get() == "Achsen" or self.cart_jog is not None or
+            event.widget.instate(["disabled"])
+        ):
+            return "break"
+        distance = limit_value(self.step.get())
+        if distance is None or distance <= 0:
+            self.cart_message = "Eine positive kartesische Schrittweite eingeben."
+        else:
+            self.cart_jog = (axis, sign * distance, self.mode.get() == "TCP")
+            self.active_motion_button = event.widget
+            self.active_motion_button.state(["pressed"])
+            self.move_cartesian()
+        self.refresh_controls()
+        return "break"
+
+    def release_cartesian(self, event):
+        if self.cart_jog is not None and event.widget is self.active_motion_button:
+            self.stop_motion()
+            self.refresh_controls()
+        return "break"
+
+    def move_cartesian(self):
+        axis, distance, tool = self.cart_jog
         try:
             pose = self.idle_pose()
-            distance = limit_value(self.step.get())
-            if distance is None or distance <= 0:
-                raise ValueError("Eine positive kartesische Schrittweite eingeben.")
-            arguments = jog_arguments(self.geometry, self.profile, pose, axis, sign * distance,
-                                      tool=self.mode.get() == "TCP")
+            arguments = jog_arguments(self.geometry, self.profile, pose, axis, distance, tool=tool)
             self.cart_request = self.link.start_job(arguments, positioning=True)
         except (ValueError, RuntimeError) as error:
+            self.stop_motion()
             self.cart_message = str(error)
         else:
-            self.cart_message = "Kartesischer Schritt läuft."
-            self.renew_motion()
-        self.refresh_controls()
+            self.cart_message = "Kartesische Fahrt läuft. Zum Stoppen Taste loslassen."
+            if self.lease_timer is None:
+                self.renew_motion()
 
     def renew_motion(self):
         if self.cart_request is None:
             super().renew_motion()
-        elif self.link is not None and self.link.renew():
-            self.lease_timer = self.window.after(60, self.renew_motion)
         else:
-            self.stop_motion()
-            self.cart_message = "Fahrfreigabe abgelaufen."
+            self.lease_timer = None
+            if monotonic() - self.snapshot_at < .4 and self.link is not None and self.link.renew():
+                self.lease_timer = self.window.after(60, self.renew_motion)
+            else:
+                self.stop_motion()
+                self.cart_message = "Fahrfreigabe abgelaufen."
+                self.refresh_controls()
 
     def stop_motion(self, _event=None):
-        if self.cart_request is not None:
+        if self.cart_jog is not None:
             self.capture_after = monotonic() + .35
-            self.cart_message = "Kartesischer Schritt gestoppt."
+            self.cart_message = "Kartesische Fahrt gestoppt."
+            self.cart_jog = None
             self.cart_request = None
         return super().stop_motion(_event)

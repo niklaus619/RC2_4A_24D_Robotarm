@@ -1,6 +1,7 @@
 """Startdatei der RC2_4A-Bedienoberfläche."""
 
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
@@ -10,8 +11,12 @@ from tkinter import filedialog, messagebox, ttk
 
 from achs_ib import AchsInbetriebnahme
 from achsprofil import SLOTS, load_profile, profile_path
-from home_all import HOME_AXES, JOB_ACTIVE, TEACH_AXES, home_all_arguments, required_fifth, teach_references
-from inform_job import InformJob, JobMove, JobOutput, JobWait, append_cube_waypoint, insert_job_output, load_job
+from home_all import HOME_AXES, JOB_ACTIVE, TEACH_AXES, home_all_arguments, required_fifth, teach_pose, teach_references
+from inform_job import (
+    InformJob, JobMove, JobOutput, JobWait, append_cube_waypoint, delete_job_step, insert_job_output, insert_job_wait,
+    load_job,
+)
+from kinematik import linear_segments, load_geometry
 from manuell import Handbetrieb, job_fault_text
 from manuell_link import ManualLink, Snapshot
 from oberflaeche import BACKGROUND, FIELD, ORANGE, TEXT, ScrollPage, configure_theme, scrollbar_feed, wrap_label
@@ -31,6 +36,38 @@ FACTORY_MODE = "Hersteller-Firmware (passiv)"
 RC2_MODE = "RC2_4A-Firmware"
 
 
+@dataclass(frozen=True)
+class LinearMove:
+    start: tuple[int, ...]
+    segments: tuple[tuple[int, ...], ...]
+
+
+PreparedStep = tuple[int, ...] | LinearMove | JobOutput | JobWait
+
+
+def prepare_job_steps(job, profile, geometry, start=(0, 0, 0, 0)) -> deque[PreparedStep]:
+    steps = deque()
+    segment_count = 0
+    for index, step in enumerate(job.steps, start=1):
+        if not isinstance(step, JobMove):
+            steps.append(step)
+            continue
+        if step.linear:
+            try:
+                segments = linear_segments(geometry, profile, start, step.steps)
+            except (ValueError, OverflowError) as error:
+                raise ValueError(f"MoveL bei Punkt {index}: {error}") from error
+            segment_count += len(segments)
+            if segment_count > 10_000:
+                raise ValueError("Der Job enthält zu viele MoveL-Teilstücke.")
+            if segments:
+                steps.append(LinearMove(start, tuple(segment.arguments for segment in segments)))
+        else:
+            steps.append(home_all_arguments(profile, step.steps, production_percent=step.speed_percent))
+        start = step.steps
+    return steps
+
+
 class Bedienung:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -46,7 +83,8 @@ class Bedienung:
         self.active_job_id: int | None = None
         self.job_name = ""
         self.job_profile = {}
-        self.job_steps: deque[tuple[int, ...] | JobOutput | JobWait] = deque()
+        self.job_steps: deque[PreparedStep] = deque()
+        self.job_repeat_steps: tuple[PreparedStep, ...] = ()
         self.job_pending_output: JobOutput | None = None
         self.job_wait_until: int | None = None
         self.job_stopping = False
@@ -138,6 +176,9 @@ class Bedienung:
         self.run_job_button = ttk.Button(actions, text="RC2-Job ausführen", command=self.execute_job,
                                          state="disabled", style="Primary.TButton")
         self.run_job_button.pack(side="right")
+        self.repeat_job_button = ttk.Button(actions, text="Dauerlauf starten",
+                                            command=lambda: self.execute_job(repeat=True), state="disabled")
+        self.repeat_job_button.pack(side="right", padx=(0, 8))
         self.stop_job_button = ttk.Button(actions, text="Job stoppen", command=self.stop_job,
                                           state="disabled", style="Stop.TButton")
         self.stop_job_button.pack(side="right", padx=(0, 8))
@@ -308,7 +349,8 @@ class Bedienung:
             self.close_manual_dialog()
         if self.teach_dialog is None:
             self.teach_dialog = TeachBetrieb(self.root, self.close_teach_dialog, self.manual_link, None,
-                                            self.current_job, self.open_job, self.save_teach_point)
+                                            self.current_job, self.open_job, self.save_teach_point,
+                                            self.delete_teach_point)
         self.teach_dialog.window.lift()
         self.update_job_controls()
 
@@ -326,6 +368,7 @@ class Bedienung:
             self.active_job_id = None
         self.cancel_job_lease()
         self.job_steps.clear()
+        self.job_repeat_steps = ()
         self.job_pending_output = None
         self.job_wait_until = None
         self.job_stopping = False
@@ -382,7 +425,9 @@ class Bedienung:
         job_loaded = self.current_job is not None and self.current_job.home_all
         if self.manual_dialog is not None:
             self.manual_dialog.set_home_running(not idle and self.job_name == "Home All")
-        self.run_job_button.configure(state="normal" if ready and job_loaded and self.current_job.steps else "disabled")
+        run_state = "normal" if ready and job_loaded and self.current_job.steps else "disabled"
+        self.run_job_button.configure(state=run_state)
+        self.repeat_job_button.configure(state=run_state)
         self.stop_job_button.configure(state="disabled" if idle or self.job_stopping else "normal")
 
     def job_ready(self, manual: Handbetrieb | None = None):
@@ -397,14 +442,29 @@ class Bedienung:
             state.pose is not None and state.job_status not in JOB_ACTIVE and monotonic() - self.snapshot_at < .4
         )
 
-    def save_teach_point(self, job, profile, point, *, after=None):
+    def save_teach_point(self, job, profile, point, *, after=None, linear=False):
         if self.teach_dialog is None or job is not self.current_job or job is None or not job.home_all:
             return
         try:
-            saved = (insert_job_output(job, point, after=after) if isinstance(point, JobOutput)
-                     else append_cube_waypoint(job, point, teach_references(profile)))
+            if isinstance(point, JobOutput):
+                saved = insert_job_output(job, point, after=after)
+            elif isinstance(point, JobWait):
+                saved = insert_job_wait(job, point, after=after)
+            else:
+                saved = append_cube_waypoint(job, point, teach_references(profile), linear=linear)
         except (OSError, ValueError) as error:
             messagebox.showerror("Teach-Punkt konnte nicht gespeichert werden", str(error),
+                                 parent=self.teach_dialog.window)
+            return
+        self.show_job(saved)
+
+    def delete_teach_point(self, job, step_index):
+        if self.teach_dialog is None or job is not self.current_job or job is None or not job.home_all:
+            return
+        try:
+            saved = delete_job_step(job, step_index)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Teach-Punkt konnte nicht gelöscht werden", str(error),
                                  parent=self.teach_dialog.window)
             return
         self.show_job(saved)
@@ -427,11 +487,11 @@ class Bedienung:
         else:
             self.start_job("Home All", manual=manual)
 
-    def execute_job(self):
+    def execute_job(self, *, repeat=False):
         if self.current_job is not None and self.current_job.steps:
-            self.start_job(self.current_job.name, self.current_job)
+            self.start_job(self.current_job.name, self.current_job, repeat=repeat)
 
-    def start_job(self, name: str, job: InformJob | None = None, *, manual: Handbetrieb | None = None):
+    def start_job(self, name: str, job: InformJob | None = None, *, manual: Handbetrieb | None = None, repeat=False):
         if not self.job_ready(manual):
             return
         link = self.manual_link
@@ -441,23 +501,32 @@ class Bedienung:
             profile = load_profile(profile_path())
             arguments = home_all_arguments(profile)
             steps = deque()
+            repeat_steps = ()
             if job is not None:
                 if job.references and job.references != teach_references(profile):
                     raise ValueError("Die Teach-Punkte gehören zu einem anderen Achsprofil.")
-                steps.extend(
-                    home_all_arguments(profile, step.steps, production_percent=step.speed_percent)
-                    if isinstance(step, JobMove) else step
-                    for step in job.steps
-                )
+                waypoints = job.waypoints
+                has_linear = any(move.linear for move in waypoints)
+                if has_linear and not self.snapshot.supports_linear_path:
+                    raise ValueError("Für durchgehendes MoveL die RC2-Firmware aktualisieren.")
+                geometry = load_geometry(profile) if has_linear else None
+                steps = prepare_job_steps(job, profile, geometry)
+                if repeat:
+                    if waypoints and waypoints[0].linear and any(waypoints[-1].steps):
+                        repeat_steps = tuple(prepare_job_steps(job, profile, geometry, start=waypoints[-1].steps))
+                    else:
+                        repeat_steps = tuple(steps)
         except (OSError, ValueError, OverflowError) as error:
             messagebox.showerror(f"{name} kann nicht ausgeführt werden", str(error), parent=parent)
             return
         if required_fifth(arguments) and not self.snapshot.fifth_enabled:
             status.set("Steller 5 im Handbetrieb freigeben.")
             return
-        followup = f" Anschliessend werden {len(steps)} Teach-Punkte ausgeführt." if steps else ""
+        followup = f" Anschliessend werden {len(job.steps)} Teach-Punkte ausgeführt." if job and job.steps else ""
+        if repeat:
+            followup += " Die Punktfolge wird bis zum Stopp wiederholt."
         confirmed = messagebox.askyesno(
-            f"{name} starten",
+            f"{name} im Dauerlauf starten" if repeat else f"{name} starten",
             "A4 referenziert zuerst, danach A1–A3 gleichzeitig. Jede Achse tastet ihren Schalter zweimal an."
             f"{followup}\n\n"
             "Arbeitsbereich räumen, Achsen sichern und den unabhängigen Not-Aus prüfen. "
@@ -472,6 +541,7 @@ class Bedienung:
             status.set(str(error))
             return
         self.job_steps = steps
+        self.job_repeat_steps = repeat_steps
         if job is not None:
             self.job_rate_status.set("")
         self.job_pending_output = None
@@ -506,6 +576,7 @@ class Bedienung:
         self.manual_link.stop()
         self.job_stopping = True
         self.job_steps.clear()
+        self.job_repeat_steps = ()
         self.set_job_status("Stopp angefordert …")
         self.update_job_controls()
 
@@ -560,10 +631,12 @@ class Bedienung:
 
     def advance_job(self, snapshot: Snapshot):
         if not self.job_steps:
-            message = ("Home All abgeschlossen · Referenzpositionen A1–A4 übernommen." if self.job_name == "Home All"
-                       else f"{self.job_name} abgeschlossen.")
-            self.finish_job(message)
-            return
+            if not self.job_repeat_steps:
+                message = ("Home All abgeschlossen · Referenzpositionen A1–A4 übernommen." if self.job_name == "Home All"
+                           else f"{self.job_name} abgeschlossen.")
+                self.finish_job(message)
+                return
+            self.job_steps.extend(self.job_repeat_steps)
         if snapshot.pose is None or snapshot.drives_enabled is not True:
             self.finish_job(f"{self.job_name} abgebrochen. Stillstand oder Antriebsfreigabe fehlen.")
             return
@@ -580,21 +653,32 @@ class Bedienung:
                 self.job_pending_output = step
                 self.set_job_status(f"{self.job_name} · {step.label}.")
             else:
-                self.active_job_id = self.manual_link.start_job(step, positioning=True)
-                rates = ", ".join(
-                    f"{axis} {rate:,}".replace(",", " ")
-                    for axis, rate in zip(HOME_AXES, step[2::15], strict=True)
-                )
-                self.set_job_status(
-                    f"{self.job_name} · Teach-Punkt wird angefahren. Produktions-Sollrate in Schritten/s · {rates}"
-                )
-        except RuntimeError as error:
+                if isinstance(step, LinearMove):
+                    if teach_pose(self.job_profile, snapshot) != step.start:
+                        raise ValueError("Die Istposition stimmt nicht mit der geplanten MoveL-Bahn überein.")
+                    self.active_job_id = self.manual_link.start_linear_path(step.segments)
+                    self.job_rate_status.set("")
+                    self.set_job_status(f"{self.job_name} · MoveL läuft.")
+                else:
+                    self.start_job_move(step)
+        except (RuntimeError, ValueError) as error:
             self.finish_job(f"{self.job_name} abgebrochen. {error}")
         else:
             if self.job_lease_timer is None:
                 self.renew_job_lease()
 
+    def start_job_move(self, arguments):
+        self.active_job_id = self.manual_link.start_job(arguments, positioning=True)
+        rates = ", ".join(
+            f"{axis} {rate:,}".replace(",", " ")
+            for axis, rate in zip(HOME_AXES, arguments[2::15], strict=True)
+        )
+        self.set_job_status(
+            f"{self.job_name} · Teach-Punkt wird angefahren. Produktions-Sollrate in Schritten/s · {rates}"
+        )
+
     def finish_job(self, status: str):
+        self.job_repeat_steps = ()
         self.set_job_status(status)
         self.cancel_job_lease()
         if self.manual_link is not None:
@@ -608,7 +692,7 @@ class Bedienung:
 
     def set_job_status(self, text: str):
         status = self.home_status if self.job_name == "Home All" else self.job_execution_status
-        status.set(text)
+        status.set(f"Dauerlauf · {text}" if self.job_repeat_steps else text)
 
     def close(self):
         self.clear_manual_connection()

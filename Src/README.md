@@ -68,6 +68,8 @@ Die Firmware beschleunigt beim Joggen und bei der Referenzfahrt. Sie bremst beim
 3. **Teach-Betrieb** öffnen und [Jobs/Cube1.JBI](../Jobs/Cube1.JBI) laden. In **Achsen** zum gewünschten Punkt joggen, anhalten und **Teach-Punkt speichern** drücken. Das Fenster zeigt die gespeicherten Punkte an. Die Datei enthält die Positionen von A1 bis A4 in Motorschritten.
 4. Den Teach-Betrieb schliessen und **RC2-Job ausführen** drücken. Cube1 startet erneut Home All und fährt anschliessend die gespeicherten Punkte in der Reihenfolge des Teachens an. Die Firmware prüft Referenzen, Endschalter und Softwaregrenzen. **Job stoppen** bricht den gesamten Ablauf ab, auch wenn nur A4 verfahren wird.
 
+**Dauerlauf starten** führt einmal Home All aus und wiederholt danach die Fahrpunkte, Schaltpunkte und Wartezeiten des geladenen Jobs. **Job stoppen** beendet den Dauerlauf.
+
 Im Teach-Betrieb **Ventil** (DO 1 / D8) oder **Pumpe** (DO 3 / D10) und **Ein** oder **Aus** auswählen. **Schaltpunkt hinzufügen** speichert die Aktion nach der markierten Zeile. Ohne Auswahl wird sie ans Ende angehängt. Beim Teach-Vorgang bleibt der Ausgang in seinem aktuellen Zustand. Die Schaltpunkte werden beim Ausführen des Jobs in der Reihenfolge der Liste ausgelöst.
 
 ```text
@@ -77,7 +79,7 @@ RC2_MOVEJ C00001
 RC2_DOUT DO1 OFF
 ```
 
-`RC2_WAIT 5000` hält den Job zwischen zwei Schritten für fünf Sekunden an. Der Wert steht in Millisekunden. Ventil und Pumpe behalten während der Pause ihren Schaltzustand. **Job stoppen** bricht auch während der Pause den Ablauf ab.
+Im selben Auswahlfeld **Pause** wählen, die Dauer in Millisekunden eingeben und **Pause hinzufügen** drücken. Die Pause wird nach der markierten Zeile eingefügt oder ohne Auswahl ans Ende angehängt. `RC2_WAIT 5000` hält den Job für fünf Sekunden an. Ventil und Pumpe behalten während der Pause ihren Schaltzustand. **Job stoppen** bricht auch während der Pause den Ablauf ab.
 
 ### Geschwindigkeit im JBI-Job
 
@@ -99,9 +101,13 @@ RC2_MOVEJ C00001 VJ=75
 
 `VJ` gibt den Anteil an der Produktionsgeschwindigkeit jeder Achse an. Zulässig sind 0,01 bis 100 Prozent mit bis zu zwei Nachkommastellen. Bei 4 000 Schritten/s Produktionsgeschwindigkeit bedeutet `VJ=25` eine Zielrate von 1 000 Schritten/s. Eine Zeile ohne `VJ` verwendet 100 Prozent. Nach dem Editieren die JBI-Datei erneut laden.
 
-**Global** verfährt den Werkzeugpunkt entlang der feststehenden Weltachsen. **TCP** verwendet die Ausrichtung des Werkzeugs beim Klick. Beide Modi verfahren XYZ in Schritten von 0,1 bis 1 mm. A4 hält dabei ihren Gelenkwinkel. Die Ausrichtung des Werkzeugs kann sich durch die Bewegung von A1–A3 ändern.
+Im Teach-Betrieb neben **Teach-Punkt speichern** den Bewegungstyp **MoveL** wählen. Der zugehörige JBI-Befehl lautet zum Beispiel `RC2_MOVEL C00001`. Ausgangspunkt ist die vorherige Fahrposition, bei der ersten Bewegung die Referenzpose. Im Dauerlauf beginnt die erste Bewegung der nächsten Runde an der letzten Fahrposition der vorigen Runde. Bei ungünstiger Referenzpose zuerst mit **MoveJ** in eine geeignete Ausgangsstellung fahren.
 
-Für Global und TCP die Kinematik am tatsächlichen Aufbau vermessen. [Axis/geometrie.json](../Axis/geometrie.json) beschreibt vier seriell angeordnete, unabhängige Drehgelenke. Alle Angaben beziehen sich auf ein gemeinsames, rechtshändiges Weltkoordinatensystem, wenn A1 bis A4 auf ihrem referenzierten Nullpunkt stehen.
+MoveL benötigt eine vermessene, freigegebene Geometrie und RC2-Firmware mit Bahnpuffer. Die Oberfläche berechnet kleine Teilstücke der TCP-Geraden, die Firmware fährt sie ohne einzelne Startfreigabe zwischen den Teilstücken ab. Die nominelle Obergrenze beträgt 5 mm/s. A4 wird zwischen den gespeicherten Gelenkwinkeln interpoliert, wobei sich die Werkzeugausrichtung ändern kann. Die Software prüft die Zwischenziele und die erreichbare Gerade im Modell vor dem Jobstart.
+
+In **Achsen**, **Global** und **TCP** die Taste **−** oder **+** gedrückt halten und zum Stoppen loslassen. **Global** verwendet die feststehenden Weltachsen. **TCP** verwendet die aktuelle Ausrichtung des Werkzeugs. Beide kartesischen Modi berechnen während des Haltens aus jeder bestätigten Position den nächsten Schritt von 0,1 bis 1 mm. A4 hält dabei ihren Gelenkwinkel. Die Ausrichtung des Werkzeugs kann sich durch die Bewegung von A1–A3 ändern.
+
+Für Global, TCP und MoveL die Kinematik am tatsächlichen Aufbau vermessen. [Axis/geometrie.json](../Axis/geometrie.json) beschreibt vier seriell angeordnete, unabhängige Drehgelenke. Alle Angaben beziehen sich auf ein gemeinsames, rechtshändiges Weltkoordinatensystem, wenn A1 bis A4 auf ihrem referenzierten Nullpunkt stehen.
 
 - Pro Achse einen Punkt auf der Drehachse in mm und einen Richtungsvektor entlang der Drehachse eintragen. Die positive Gelenkbewegung folgt der Rechte-Hand-Regel um diesen Vektor.
 - Unter `tcp` den Werkzeugpunkt in mm und die rechtwinkligen Richtungsvektoren `x` und `z` des Werkzeugs in derselben Referenzpose eintragen.

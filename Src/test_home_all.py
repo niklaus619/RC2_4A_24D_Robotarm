@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from achsprofil import load_profile, profile_path, validate_profile
 from home_all import HOME_AXES, home_all_arguments, teach_references
-from inform_job import JobMove, JobOutput, append_cube_waypoint, insert_job_output, load_job
+from inform_job import JobMove, JobOutput, append_cube_waypoint, delete_job_step, insert_job_output, load_job
 from manuell import job_fault_text, motion_arguments
 from manuell_link import ManualLink, parse_snapshot
 
@@ -150,6 +150,40 @@ class HomeAllTests(unittest.TestCase):
         link.stop()
         self.assertEqual(link.take()[1], b"RC2_STOP\n")
 
+    def test_path_view_preserves_pose_and_reports_buffer_progress(self):
+        prefix = b"RC2_VIEW/C 0 0 0 POSITION_OK 000000000 000 2 42 "
+        active = parse_snapshot(prefix + b"POSITION 3", 0)
+        self.assertTrue(active.supports_linear_path)
+        self.assertEqual(active.path_started, 3)
+        self.assertIsNone(active.pose)
+        completed = parse_snapshot(prefix + b"DONE 0 1 11 2 22 3 33 4 44 5 55 12000 2500 2510 2520 2530 2540", 0)
+        self.assertEqual(completed.pose[3], (4, 44))
+        self.assertEqual(completed.path_started, 0)
+        self.assertEqual(completed.measurements.voltage_mv, 12000)
+        self.assertIsNone(parse_snapshot(prefix + b"POSITION -1", 0))
+
+    def test_link_streams_path_in_order_with_bounded_buffer_and_cancels_on_stop(self):
+        link = ManualLink()
+        segments = tuple(tuple(value + index for value in range(60)) for index in range(12))
+        command_id = link.start_linear_path(segments)
+        keep = f"RC2_KEEP {command_id}\n".encode("ascii")
+        _, payload, request = link.take()
+        self.assertTrue(payload.startswith(f"RC2_PATH 12 {command_id} ".encode("ascii")))
+        self.assertLess(len(payload), 512)
+        self.assertEqual(request, command_id)
+        for index in range(1, 9):
+            expected = [segments[index][base + offset] for base in range(0, 60, 15) for offset in (12, 2)]
+            command = " ".join(map(str, (command_id, index, *expected)))
+            self.assertEqual(link.take()[1], keep + f"RC2_SEG {command}\n".encode("ascii"))
+        self.assertEqual(link.take()[1], keep)
+        link.report_path_progress(parse_snapshot(b"RC2_VIEW/C 0 0 0 FAEHRT 000000000 000 2 0 POSITION 3", 0))
+        self.assertEqual(link.take()[1], keep)
+        progress = f"RC2_VIEW/C 0 0 0 FAEHRT 000000000 000 2 {command_id} POSITION 3".encode("ascii")
+        link.report_path_progress(parse_snapshot(progress, 0))
+        self.assertTrue(link.take()[1].startswith(keep + f"RC2_SEG {command_id} 9 ".encode("ascii")))
+        link.stop()
+        self.assertEqual(link.take()[1], b"RC2_STOP\n")
+
     def test_stop_cancels_unsent_start(self):
         link = ManualLink()
         arguments = home_all_arguments(load_profile(profile_path()))
@@ -189,6 +223,26 @@ class HomeAllTests(unittest.TestCase):
                     path.write_text(edited.replace("12,5", invalid), encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "VJ"):
                         load_job(path)
+
+    def test_movej_and_movel_can_share_a_position(self):
+        source = "/JOB\n//NAME Prog1\n//POS\n///NPOS 0,0,0,0,0,0\n//INST\nNOP\nRC2_HOME ALL\nEND\n"
+        references = teach_references(load_profile(profile_path()))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Prog1.JBI"
+            path.write_text(source, encoding="utf-8")
+            job = append_cube_waypoint(load_job(path), (1, 2, 3, 4), references, linear=True)
+            self.assertIn("RC2_MOVEL C00000", job.text)
+            path.write_text(job.text.replace("END", "RC2_MOVEJ C00000\nEND"), encoding="utf-8")
+            job = load_job(path)
+            self.assertEqual(tuple(move.linear for move in job.waypoints), (True, False))
+            job = delete_job_step(job, 1)
+            self.assertTrue(job.home_all)
+            self.assertEqual(job.positions, 1)
+            self.assertTrue(job.waypoints[0].linear)
+            job = delete_job_step(job, 0)
+            self.assertTrue(job.home_all)
+            self.assertEqual(job.positions, 0)
+            self.assertFalse(job.references)
 
     def test_job_waits_for_drive_toggle_to_finish(self):
         link = ManualLink()

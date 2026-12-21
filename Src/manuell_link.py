@@ -1,11 +1,15 @@
-"""Zustand für den seriellen Handbetrieb und die Totmann-Verlängerung."""
+"""Zustand für die serielle Steuerung und die Totmann-Verlängerung."""
 
+from collections import deque
 from dataclasses import dataclass
 from secrets import randbelow
 from threading import Lock
 from time import monotonic
 
 from achsprofil import INPUT_PINS
+
+
+PATH_BUFFER_CAPACITY = 8
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,8 @@ class Snapshot:
     pose: tuple[tuple[int, int], ...] | None = None
     supports_measurements: bool = False
     position_rates: tuple[int, ...] | None = None
+    supports_linear_path: bool = False
+    path_started: int = 0
 
 
 def parse_snapshot(line: bytes, slot: int) -> Snapshot | None:
@@ -69,10 +75,18 @@ def parse_snapshot(line: bytes, slot: int) -> Snapshot | None:
         position_rates = None
         job_id = 0
         job_status = "IDLE"
-        job_view = prefix in ("RC2_VIEW/A", "RC2_VIEW/B")
+        linear_view = prefix == "RC2_VIEW/C"
+        path_started = 0
+        if linear_view:
+            if len(drive_state) < 4:
+                return None
+            path_started = int(drive_state.pop(3))
+            if not 0 <= path_started <= 1000:
+                return None
+        job_view = prefix in ("RC2_VIEW/A", "RC2_VIEW/B", "RC2_VIEW/C")
         if prefix == "RC2_VIEW/9" or job_view:
             idle_length = 19 if job_view else 9
-            if prefix == "RC2_VIEW/B" and len(drive_state) == idle_length + 5 and drive_state[2] == "DONE":
+            if prefix in ("RC2_VIEW/B", "RC2_VIEW/C") and len(drive_state) == idle_length + 5 and drive_state[2] == "DONE":
                 position_rates = tuple(map(int, drive_state[idle_length:]))
                 if any(rate < 0 for rate in position_rates):
                     return None
@@ -108,7 +122,8 @@ def parse_snapshot(line: bytes, slot: int) -> Snapshot | None:
                         supports_jobs=job_view, job_id=job_id, job_status=job_status,
                         measurements=measurements, pose=pose,
                         supports_measurements=job_view or prefix in ("RC2_VIEW/8", "RC2_VIEW/9"),
-                        position_rates=position_rates)
+                        position_rates=position_rates, supports_linear_path=linear_view,
+                        path_started=path_started)
     except (ValueError, UnicodeError):
         return None
 
@@ -120,6 +135,8 @@ class ManualLink:
         self.motion: tuple[int, bytes] | None = None
         self.job: tuple[int, bytes] | None = None
         self.job_start = b""
+        self.path_pending: deque[bytes] = deque()
+        self.path_sent = self.path_started = 0
         self.refreshed_at = 0.0
         self.outputs: dict[int, bool] = {}
         self.drives_requested: int | None = None
@@ -145,6 +162,7 @@ class ManualLink:
                 raise RuntimeError("Antriebsfreigabe wird noch umgeschaltet.")
             self.motion = None
             self.zero_requested = None
+            self.path_pending.clear()
             command_id = randbelow(2**31 - 1) + 1
             params = " ".join(map(str, (command_id, *arguments)))
             command = "RC2_MOVEALL" if positioning else "RC2_HOMESTAGED"
@@ -153,12 +171,41 @@ class ManualLink:
             self.refreshed_at = monotonic()
             return command_id
 
+    def start_linear_path(self, segments: tuple[tuple[int, ...], ...]) -> int:
+        with self.lock:
+            if self.drives_requested is not None:
+                raise RuntimeError("Antriebsfreigabe wird noch umgeschaltet.")
+            if not 1 <= len(segments) <= 1000 or any(len(segment) != 60 for segment in segments):
+                raise ValueError("Ungültige MoveL-Bahn.")
+            command_id = randbelow(2**31 - 1) + 1
+            pending = deque()
+            for index, segment in enumerate(segments[1:], start=1):
+                data = (value for base in range(0, 60, 15) for value in (segment[base + 12], segment[base + 2]))
+                params = " ".join(map(str, (command_id, index, *data)))
+                pending.append(f"RC2_SEG {params}\n".encode("ascii"))
+            params = " ".join(map(str, (len(segments), command_id, *segments[0])))
+            self.motion = None
+            self.zero_requested = None
+            self.job_start = f"RC2_PATH {params}\n".encode("ascii")
+            self.job = (command_id, f"RC2_KEEP {command_id}\n".encode("ascii"))
+            self.path_pending = pending
+            self.path_sent = self.path_started = 1
+            self.refreshed_at = monotonic()
+            return command_id
+
+    def report_path_progress(self, snapshot: Snapshot):
+        with self.lock:
+            if (self.path_pending and self.job is not None and snapshot.job_id == self.job[0] and
+                    self.path_started < snapshot.path_started <= self.path_sent):
+                self.path_started = snapshot.path_started
+
     def start_job_output(self, channel: int, enabled: bool) -> int:
         with self.lock:
             if self.drives_requested is not None:
                 raise RuntimeError("Antriebsfreigabe wird noch umgeschaltet.")
             self.motion = None
             self.zero_requested = None
+            self.path_pending.clear()
             command_id = randbelow(2**31 - 1) + 1
             stop = b"RC2_STOP\n"
             self.job_start = stop + f"RC2_DO {channel} {int(enabled)}\n".encode("ascii")
@@ -190,6 +237,7 @@ class ManualLink:
             self.motion = None
             self.job = None
             self.zero_requested = None
+            self.path_pending.clear()
 
     def switch(self, channel: int, value: bool):
         with self.lock:
@@ -216,6 +264,10 @@ class ManualLink:
             request_id, data = self.motion or self.job or (None, b"RC2_STOP\n")
             if self.job is not None and self.job_start:
                 data = self.job_start
+            elif (self.job is not None and self.path_pending and
+                  self.path_sent - self.path_started < PATH_BUFFER_CAPACITY):
+                data += self.path_pending.popleft()
+                self.path_sent += 1
             self.job_start = b""
             if self.drives_requested is not None:
                 data += f"RC2_EN {self.drives_requested}\n".encode("ascii")

@@ -95,7 +95,7 @@ def monitor_manual(port: serial.Serial, stop: Event, events: Queue, link: Manual
                 if command_id != request_id:
                     next_status = now
                 request_id = command_id
-                job_motion = command.startswith((b"RC2_HOMESTAGED ", b"RC2_MOVEALL ", b"RC2_KEEP "))
+                job_motion = command.startswith((b"RC2_HOMESTAGED ", b"RC2_MOVEALL ", b"RC2_PATH ", b"RC2_KEEP "))
             if pending is not None:
                 status_slot, status_request_id, deadline = pending
                 response.extend(port.read(256))
@@ -103,6 +103,7 @@ def monitor_manual(port: serial.Serial, stop: Event, events: Queue, link: Manual
                     snapshot = parse_snapshot(response.partition(b"\n")[0], status_slot)
                     if snapshot is None:
                         return False
+                    link.report_path_progress(snapshot)
                     events.put(("snapshot", replace(snapshot, request_id=status_request_id)))
                     response.clear()
                     pending = None
@@ -148,7 +149,7 @@ def monitor_connection(
                 return
             events.put(("ready", f"Verbunden mit {device} · RC2-Steuerkanal aktiv"))
             if manual is not None:
-                for view in ("RC2_VIEWB", "RC2_VIEWA", "RC2_VIEW9", "RC2_VIEW8", "RC2_VIEW7", "RC2_VIEW6",
+                for view in ("RC2_VIEWC", "RC2_VIEWB", "RC2_VIEWA", "RC2_VIEW9", "RC2_VIEW8", "RC2_VIEW7", "RC2_VIEW6",
                              "RC2_VIEW5", "RC2_VIEW4", "RC2_VIEW3", "RC2_VIEW2", "RC2_VIEW"):
                     if stop.is_set():
                         return

@@ -1,8 +1,8 @@
-"""Kartesische Teach-Schritte aus vermessenen Drehachsen und Werkzeugdaten."""
+"""Kartesische Bewegungen aus vermessenen Drehachsen und Werkzeugdaten."""
 
 from dataclasses import dataclass
 import json
-from math import cos, isfinite, radians, sin, sqrt
+from math import ceil, cos, isfinite, radians, sin, sqrt
 
 from achsprofil import limit_value, profile_path
 from home_all import HOME_AXES, TEACH_AXES, home_all_arguments, teach_references
@@ -77,11 +77,11 @@ def load_geometry(profile) -> Geometry:
     if not isinstance(data, dict):
         raise ValueError("Axis/geometrie.json muss ein JSON-Objekt enthalten.")
     if data.get("freigegeben") is not True:
-        raise ValueError("Für Global und TCP die Geometrie in Axis/geometrie.json vermessen und freigeben.")
+        raise ValueError("Für Global, TCP und MoveL die Geometrie in Axis/geometrie.json vermessen und freigeben.")
     if data.get("referenzsignaturen") != list(teach_references(profile)):
         raise ValueError("Die Geometrie gehört zu einem anderen Achsprofil oder Referenzstand.")
     if any(profile[axis]["einheit"] != "°" for axis in TEACH_AXES):
-        raise ValueError("Global und TCP benötigen vier Drehachsen in Grad.")
+        raise ValueError("Global, TCP und MoveL benötigen vier Drehachsen in Grad.")
     try:
         joints = tuple(
             (vector(data["achsen"][axis]["punkt_mm"]), unit(vector(data["achsen"][axis]["richtung"])))
@@ -97,14 +97,7 @@ def load_geometry(profile) -> Geometry:
         raise ValueError("Axis/geometrie.json enthält keine vollständige Achs- und TCP-Geometrie.") from error
 
 
-def jog_arguments(geometry: Geometry, profile, steps: tuple[int, ...], axis: int, distance: float, *, tool: bool):
-    if not .1 <= abs(distance) <= 1:
-        raise ValueError("Die kartesische Schrittweite muss zwischen 0,1 und 1 mm liegen.")
-    conversions = tuple(limit_value(profile[axis]["schritte_pro_einheit"]) for axis in TEACH_AXES)
-    start = tuple(step / conversion for step, conversion in zip(steps, conversions))
-    origin, basis = geometry.forward(start)
-    direction = basis[axis] if tool else tuple(float(i == axis) for i in range(3))
-    target = add(origin, scale(direction, distance))
+def solve_position(geometry: Geometry, start: tuple[float, ...], target: Vector, max_delta: float):
     angles = list(start)
     for _ in range(12):
         position, _ = geometry.forward(angles)
@@ -124,26 +117,98 @@ def jog_arguments(geometry: Geometry, profile, steps: tuple[int, ...], axis: int
         correction = (dot(error, cross(b, c)), dot(a, cross(error, c)), dot(a, cross(b, error)))
         for i, amount in enumerate(correction):
             angles[i] += amount / determinant
-        if any(abs(angle - previous) > 3 for angle, previous in zip(angles, start)):
-            raise ValueError("Der kartesische Schritt würde eine Achse um mehr als 3° bewegen.")
+        if any(abs(angle - previous) > max_delta for angle, previous in zip(angles, start)):
+            raise ValueError(f"Der kartesische Schritt würde eine Achse um mehr als {max_delta:g}° bewegen.")
+    return tuple(angles)
 
+
+def joint_angles(steps, conversions):
+    return tuple(step / conversion for step, conversion in zip(steps, conversions, strict=True))
+
+
+def jog_arguments(geometry: Geometry, profile, steps: tuple[int, ...], axis: int, distance: float, *, tool: bool):
+    if not .1 <= abs(distance) <= 1:
+        raise ValueError("Die kartesische Schrittweite muss zwischen 0,1 und 1 mm liegen.")
+    conversions = tuple(limit_value(profile[axis]["schritte_pro_einheit"]) for axis in TEACH_AXES)
+    start = joint_angles(steps, conversions)
+    origin, basis = geometry.forward(start)
+    direction = basis[axis] if tool else tuple(float(i == axis) for i in range(3))
+    target = add(origin, scale(direction, distance))
+    angles = solve_position(geometry, start, target, 3)
     goal = tuple(round(angle * conversion) for angle, conversion in zip(angles, conversions))
-    rounded = tuple(step / conversion for step, conversion in zip(goal, conversions))
+    rounded = joint_angles(goal, conversions)
     if any(abs(angle - previous) > 3 for angle, previous in zip(rounded, start)):
         raise ValueError("Die Schrittauflösung würde eine Achse um mehr als 3° bewegen.")
     actual, _ = geometry.forward(rounded)
     if steps == goal or norm(subtract(target, actual)) > .05:
         raise ValueError("Der kartesische Schritt ist mit der aktuellen Stellung oder Schrittauflösung nicht erreichbar.")
+    return synchronized_arguments(profile, steps, goal, conversions)
+
+
+def synchronized_arguments(profile, start, goal, conversions, *, minimum_time=0):
     arguments = list(home_all_arguments(profile, goal))
-    # Die Achsen erreichen das kleine Teilstück mit ähnlicher Fahrzeit. A4 bleibt stehen.
-    deltas = dict(zip(TEACH_AXES, (abs(end - begin) for begin, end in zip(steps, goal))))
+    # Proportionale Raten für kleine Teilstücke mit gemeinsamer nomineller Fahrzeit.
+    deltas = dict(zip(TEACH_AXES, (abs(end - begin) for begin, end in zip(start, goal))))
     travel_time = max(
         deltas[name] / min(arguments[15 * index + 2], 8 * conversions[TEACH_AXES.index(name)])
         for index, name in enumerate(HOME_AXES)
     )
+    travel_time = max(travel_time, minimum_time)
     for index, name in enumerate(HOME_AXES):
         base = 15 * index
         rate = max(1, int(deltas[name] / travel_time))
         arguments[base + 2:base + 4] = [rate, rate]
         arguments[base + 10:base + 12] = [0, 0]
     return tuple(arguments)
+
+
+@dataclass(frozen=True)
+class LinearSegment:
+    start: tuple[int, ...]
+    arguments: tuple[int, ...]
+
+
+def linear_segments(geometry: Geometry, profile, start: tuple[int, ...], goal: tuple[int, ...]):
+    home_all_arguments(profile, start)
+    home_all_arguments(profile, goal)
+    if start == goal:
+        return ()
+    conversions = tuple(limit_value(profile[axis]["schritte_pro_einheit"]) for axis in TEACH_AXES)
+    initial = joint_angles(start, conversions)
+    final = joint_angles(goal, conversions)
+    origin, _ = geometry.forward(initial)
+    destination, _ = geometry.forward(final)
+    displacement = subtract(destination, origin)
+    distance = norm(displacement)
+    count = max(1, ceil(distance), ceil(2 * max(abs(a - b) for a, b in zip(initial, final))))
+    if count > 1000:
+        raise ValueError("Die MoveL-Strecke ist zu lang. Verwende weitere Teach-Punkte.")
+
+    segments = []
+    previous, angles = start, initial
+    for index in range(1, count + 1):
+        fraction = index / count
+        target = add(origin, scale(displacement, fraction))
+        if index == count:
+            waypoint = goal
+        else:
+            a4 = initial[3] + fraction * (final[3] - initial[3])
+            a4_steps = round(a4 * conversions[3])
+            seed = (*angles[:3], a4_steps / conversions[3])
+            solved = solve_position(geometry, seed, target, 1)
+            waypoint = tuple(round(angle * conversion) for angle, conversion in zip(solved, conversions))
+        next_angles = joint_angles(waypoint, conversions)
+        if any(abs(a - b) > 1 for a, b in zip(angles, next_angles)):
+            raise ValueError("MoveL erreicht die Zielstellung nicht auf derselben Gelenkbahn.")
+        for part in (.25, .5, .75, 1):
+            sample = tuple(a + part * (b - a) for a, b in zip(angles, next_angles))
+            actual, _ = geometry.forward(sample)
+            expected = add(origin, scale(displacement, (index - 1 + part) / count))
+            if norm(subtract(actual, expected)) > .05:
+                raise ValueError("MoveL ist mit dieser Gelenkstellung oder Schrittauflösung nicht erreichbar.")
+        if waypoint != previous:
+            arguments = synchronized_arguments(profile, previous, waypoint, conversions,
+                                               minimum_time=max(.15, distance / count / 5))
+            segments.append(LinearSegment(previous, arguments))
+        previous, angles = waypoint, next_angles
+    return tuple(segments)

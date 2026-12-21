@@ -67,6 +67,21 @@ struct HomeJob {
 };
 HomeJob homeJob;
 
+constexpr uint8_t PathCapacity = 8;
+constexpr uint16_t MaxPathSegments = 1000;
+struct PathSegment {
+    long targets[4];
+    uint16_t rates[4];
+};
+struct LinearPath {
+    PathSegment queue[PathCapacity];
+    uint8_t slots[4];
+    uint8_t head = 0, count = 0;
+    uint16_t total = 0, received = 0, started = 0;
+    unsigned long deadline = 0;
+};
+LinearPath linearPath;
+
 enum HomePhase : uint8_t { HomeNone, HomeInitialBackoff, HomeFastSeek, HomeRelease, HomeFineSeek };
 
 bool anyMotionActive() {
@@ -82,6 +97,7 @@ void stop(Motion& motion, const __FlashStringHelper* reason) {
 }
 
 void stopAll(const __FlashStringHelper* reason) {
+    linearPath.total = 0;
     if (homeJob.running) {
         for (uint8_t slot = 0; slot < AxisCount; ++slot) {
             Motion& motion = motions[slot];
@@ -283,6 +299,7 @@ void activateJobAxis(Motion& motion) {
 
 void keepJob(unsigned long id) {
     if (!homeJob.running || homeJob.id != id) return;
+    if (linearPath.total) linearPath.deadline = millis() + LeaseMs;
     for (Motion& motion : motions) {
         if (motion.jobMember && motion.direction) motion.deadline = millis() + LeaseMs;
     }
@@ -299,6 +316,7 @@ void startHomeAll(const long* args, bool positioning = false) {
         keepJob(id);
         return;
     }
+    linearPath.total = 0;
     homeJob.positionRatesReady = false;
     if (homeJob.running) {
         for (Motion& motion : motions) {
@@ -394,8 +412,83 @@ void startHomeAll(const long* args, bool positioning = false) {
     }
 }
 
+void failPath(const __FlashStringHelper* reason) {
+    stopAll(reason);
+    homeJob.positionRatesReady = false;
+    homeJob.status = reason;
+}
+
+void startPath(const long* args) {
+    const long total = args[0];
+    if (total < 1 || total > MaxPathSegments || args[1] <= 0) return;
+    if (homeJob.id == static_cast<unsigned long>(args[1])) return;
+    for (uint8_t i = 0; i < 4; ++i) {
+        const long* axis = args + 2 + i * 15;
+        if (axis[2] < 1 || axis[2] > MaxJogRate || axis[10] != 0 || axis[11] != 0) return;
+    }
+    startHomeAll(args + 1, true);
+    if (!homeJob.running) return;
+    linearPath.total = total;
+    linearPath.head = linearPath.count = 0;
+    linearPath.started = linearPath.received = 1;
+    linearPath.deadline = millis() + LeaseMs;
+    for (uint8_t i = 0; i < 4; ++i) linearPath.slots[i] = args[2 + i * 15];
+}
+
+void enqueuePathSegment(const long* args) {
+    if (!linearPath.total || homeJob.id != static_cast<unsigned long>(args[0])) return;
+    if (args[1] != linearPath.received || linearPath.received >= linearPath.total ||
+        linearPath.count == PathCapacity) {
+        failPath(F("BAHNPUFFER"));
+        return;
+    }
+    PathSegment& segment = linearPath.queue[(linearPath.head + linearPath.count) % PathCapacity];
+    for (uint8_t i = 0; i < 4; ++i) {
+        const long target = args[2 + i * 2], rate = args[3 + i * 2];
+        const Motion& motion = motions[linearPath.slots[i]];
+        if (target < motion.minimum || target > motion.maximum || rate < 1 || rate > MaxJogRate) {
+            failPath(F("ZIEL_ODER_REFERENZ"));
+            return;
+        }
+        segment.targets[i] = target;
+        segment.rates[i] = rate;
+    }
+    ++linearPath.count;
+    ++linearPath.received;
+}
+
+void advancePath() {
+    if (!linearPath.count) {
+        failPath(F("BAHNPUFFER_LEER"));
+        return;
+    }
+    const PathSegment& segment = linearPath.queue[linearPath.head];
+    for (uint8_t i = 0; i < 4; ++i) {
+        const Motion& motion = motions[linearPath.slots[i]];
+        if (labs(segment.targets[i] - positions[motion.slot].steps) > motion.span) {
+            failPath(F("MESSWEG"));
+            return;
+        }
+    }
+    linearPath.head = (linearPath.head + 1) % PathCapacity;
+    --linearPath.count;
+    ++linearPath.started;
+    for (uint8_t i = 0; i < 4; ++i) {
+        Motion& motion = motions[linearPath.slots[i]];
+        motion.target = segment.targets[i];
+        motion.targetRate = segment.rates[i];
+        motion.remaining = motion.span;
+        motion.homeComplete = false;
+        activateJobAxis(motion);
+    }
+}
+
 void updateHomeJob() {
     if (!homeJob.running) return;
+    if (linearPath.total && static_cast<long>(millis() - linearPath.deadline) >= 0) {
+        failPath(F("ZEITUEBERWACHUNG"));
+        return;
+    }
     bool allComplete = true;
     const __FlashStringHelper* failure = nullptr;
     for (const Motion& motion : motions) {
@@ -422,6 +515,7 @@ void updateHomeJob() {
                 }
             }
         }
+        linearPath.total = 0;
         homeJob.running = false;
         homeJob.status = failure;
     } else if (allComplete && homeJob.firstStage) {
@@ -430,9 +524,12 @@ void updateHomeJob() {
         for (Motion& motion : motions) {
             if (motion.jobMember && motion.id == homeJob.id && motion.pending) activateJobAxis(motion);
         }
+    } else if (allComplete && linearPath.total && linearPath.started < linearPath.total) {
+        advancePath();
     } else if (allComplete) {
+        homeJob.positionRatesReady = homeJob.positioning && !linearPath.total;
+        linearPath.total = 0;
         homeJob.running = false;
-        homeJob.positionRatesReady = homeJob.positioning;
         homeJob.status = F("DONE");
     }
 }
@@ -457,7 +554,7 @@ void view(uint8_t slot, char version) {
         Serial.write(' ');
         Serial.write(version >= '3' ? '0' + driveMode : (driveMode == DrivesOff ? '0' : '1'));
     }
-    if (version == '9' || version == 'A' || version == 'B') {
+    if (version >= '9') {
         Serial.write(' ');
         Serial.print(homeJob.id);
         Serial.write(' ');
@@ -467,6 +564,10 @@ void view(uint8_t slot, char version) {
             Serial.print(static_cast<int>(homeJob.blockedSlot));
             Serial.write(':');
             Serial.print(static_cast<int>(homeJob.blockedSwitch));
+        }
+        if (version == 'C') {
+            Serial.write(' ');
+            Serial.print(linearPath.total ? linearPath.started : 0);
         }
     }
     if (version >= '8' && !manualMotionActive()) {
@@ -479,7 +580,7 @@ void view(uint8_t slot, char version) {
             }
         }
         printMeasurements();
-        if (version == 'B' && homeJob.positionRatesReady) {
+        if (version >= 'B' && homeJob.positionRatesReady) {
             for (const Motion& axis : motions) {
                 unsigned long rate = 0;
                 if (axis.jobMember && axis.id == homeJob.id && axis.positioningDurationMs) {
@@ -668,12 +769,18 @@ bool handleManual(char* line) {
             homeJob.positionRatesReady = false;
             homeJob.status = F("PARAMETER");
         }
+    } else if (strcmp(command, "RC2_PATH") == 0) {
+        long args[62];
+        if (readArguments(args, 62)) startPath(args);
+    } else if (strcmp(command, "RC2_SEG") == 0) {
+        long args[10];
+        if (readArguments(args, 10)) enqueuePathSegment(args);
     } else if (strcmp(command, "RC2_VIEW") == 0 || strcmp(command, "RC2_VIEW2") == 0 ||
                strcmp(command, "RC2_VIEW3") == 0 || strcmp(command, "RC2_VIEW4") == 0 ||
                strcmp(command, "RC2_VIEW5") == 0 || strcmp(command, "RC2_VIEW6") == 0 ||
                strcmp(command, "RC2_VIEW7") == 0 || strcmp(command, "RC2_VIEW8") == 0 ||
                strcmp(command, "RC2_VIEW9") == 0 || strcmp(command, "RC2_VIEWA") == 0 ||
-               strcmp(command, "RC2_VIEWB") == 0) {
+               strcmp(command, "RC2_VIEWB") == 0 || strcmp(command, "RC2_VIEWC") == 0) {
         long args[1];
         const char version = command[8] ? command[8] : '1';
         if (readArguments(args, 1) && args[0] >= 0 && args[0] < AxisCount) view(args[0], version);

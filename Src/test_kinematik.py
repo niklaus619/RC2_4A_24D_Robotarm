@@ -2,7 +2,7 @@ import unittest
 
 from achsprofil import blank_profile
 from home_all import HOME_AXES, TEACH_AXES
-from kinematik import Geometry, add, jog_arguments, norm, subtract
+from kinematik import Geometry, add, jog_arguments, linear_segments, norm, scale, subtract
 
 
 class KinematikTests(unittest.TestCase):
@@ -41,3 +41,32 @@ class KinematikTests(unittest.TestCase):
     def test_rejects_singular_motion(self):
         with self.assertRaisesRegex(ValueError, "nicht eindeutig"):
             jog_arguments(self.geometry, self.profile, (0, 0, 0, 0), 0, 1, tool=False)
+
+    def test_linear_segments_follow_tcp_chord_and_reach_exact_taught_steps(self):
+        initial = (30, 30, 30, 60)
+        final = (41, 32, 35, 58)
+        start, goal = (tuple(round(angle * conversion) for angle, conversion in zip(pose, self.conversions))
+                       for pose in (initial, final))
+        segments = linear_segments(self.geometry, self.profile, start, goal)
+        self.assertGreater(len(segments), 1)
+        origin, _ = self.geometry.forward(initial)
+        destination, _ = self.geometry.forward(final)
+        chord = subtract(destination, origin)
+        previous = start
+        for segment in segments:
+            self.assertEqual(segment.start, previous)
+            targets = dict(zip(HOME_AXES, segment.arguments[12::15]))
+            endpoint = tuple(targets[axis] for axis in TEACH_AXES)
+            for fraction in (.25, .5, .75, 1):
+                angles = tuple((a + fraction * (b - a)) / conversion
+                               for a, b, conversion in zip(previous, endpoint, self.conversions))
+                actual, _ = self.geometry.forward(angles)
+                offset = subtract(actual, origin)
+                projection = sum(a * b for a, b in zip(offset, chord)) / norm(chord)**2
+                self.assertLessEqual(norm(subtract(offset, scale(chord, projection))), .05)
+            previous = endpoint
+        self.assertEqual(previous, goal)
+
+    def test_linear_segments_reject_software_limit_before_motion(self):
+        with self.assertRaisesRegex(ValueError, "Softwaregrenzen"):
+            linear_segments(self.geometry, self.profile, (7500, 7500, 7500, 0), (10**6, 7500, 7500, 0))

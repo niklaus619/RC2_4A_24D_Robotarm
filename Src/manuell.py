@@ -26,6 +26,8 @@ STATUS_TEXT = {
     "JOB_ABBRUCH": "Gruppenfahrt gestoppt. Ursache steht oben.",
     "MESSWEG": "Eingestellter Messweg erreicht", "ZEITUEBERWACHUNG": "Fahrfreigabe abgelaufen",
     "PARAMETER": "Firmware hat die Fahrparameter abgelehnt",
+    "BAHNPUFFER": "MoveL-Teilstücke wurden in falscher Reihenfolge empfangen oder der Bahnpuffer war voll",
+    "BAHNPUFFER_LEER": "Der Bahnpuffer war leer. MoveL wurde gestoppt",
     "ANTRIEBE_AUS": "Antriebe vor dem Verfahren einschalten",
     "STELLER_5_AUS": "Steller 5 ist nicht freigegeben",
 }
